@@ -1,0 +1,147 @@
+namespace omarchy_blood
+
+// Reuse the installed Omarchy CLI translations without spawning a process
+// for every label. The JSON path never needs the desktop or its catalogs.
+priv struct Locale {
+    catalog: str
+    decimal: str
+    zero: u32
+}
+
+priv fn field(json: str, key: str, fallback: str) -> str {
+    let value = std.json.Cursor.new(json).field(key) ?? return fallback.clone()
+    let text = value.as_str() ?? return fallback.clone()
+    if text.is_empty() || text.contains("\n") || text.contains("\t") || text.contains("\r") || text.contains("<") {
+        return fallback.clone()
+    }
+    text
+}
+
+priv fn locale() -> Locale needs { std.sys.Fs, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let config = std.sys.Env.var("XDG_CONFIG_HOME") ?? "$home/.config"
+    let path = std.sys.Env.var("OMARCHY_LANGUAGE_FILE") ?? "$config/omarchy/language"
+    let lang = (std.sys.Fs.read_text(path) ?? "").trim()
+    let english = Locale { catalog: "", decimal: ".", zero: 48 }
+    if lang.is_empty() || lang == "en" || lang.len() > 6 { return english }
+    for c in lang.chars() {
+        if c != 45 && !(c >= 65 && c <= 90) && !(c >= 97 && c <= 122) { return english }
+    }
+    let base = std.sys.Env.var("OMARCHY_PATH") ?? "/usr/share/omarchy"
+    let dir = "$base/default/i18n"
+    let catalog = std.sys.Fs.read_text("$dir/$lang/cli.json") ?? return english
+    let registry = std.sys.Fs.read_text("$dir/locales.json") ?? ""
+    let info = std.json.Cursor.new(registry).field(lang) ?? return Locale { catalog: move catalog, decimal: ".", zero: 48 }
+    let digit = info.opt_str("zeroDigit") ?? .None
+    let zero = match digit ?? "0" {
+        "۰" => 1776,
+        "০" => 2534,
+        _ => 48,
+    }
+    let sep = info.opt_str("decimal") ?? .None
+    let decimal = match sep ?? "." { "," => ",", "٫" => "٫", _ => "." }
+    Locale { catalog: move catalog, decimal: move decimal, zero: zero }
+}
+
+priv fn number(loc: Locale, s: str) -> str {
+    let result = ""
+    for c in s.chars() {
+        if c >= 48 && c <= 57 {
+            std.text.push_scalar(mut result, loc.zero + (c - 48))
+        } else if c == 46 {
+            result.push(loc.decimal)
+        } else {
+            std.text.push_scalar(mut result, c)
+        }
+    }
+    result
+}
+
+priv fn label(loc: Locale, key: str, fallback: str, first: str) -> str {
+    field(loc.catalog, "battery.$key", fallback).replace("%1", first)
+}
+
+priv fn duration(loc: Locale, minutes: Option<u64>) -> str {
+    let .Some(total) = minutes else { return "" }
+    let hours = number(loc, "${total / 60}")
+    let rest = number(loc, "${total % 60}")
+    if total < 60 { return label(loc, "durationMinutes", "%1m", rest) }
+    if total % 60 == 0 { return label(loc, "durationHours", "%1h", hours) }
+    label(loc, "durationHoursMinutes", "%1h %2m", hours).replace("%2", rest)
+}
+
+priv fn watts(rate: f64) -> str {
+    let value = std.text.fmt_f64_fixed_ties_even(rate, 1)
+    value.replace(".0", "")
+}
+
+priv fn threshold(b: Battery) -> str {
+    let .Some(end) = b.threshold_end else { return "" }
+    if b.threshold_start is .Some(start) && start != end { return "$start-$end%" }
+    "$end%"
+}
+
+// Match the installed panel's capabilities, including systems that backport
+// the charge controls. Only inspect the stock component as bounded text.
+priv fn charge_panel() -> bool needs { std.sys.Fs, std.sys.Env } {
+    let base = std.sys.Env.var("OMARCHY_PATH") ?? "/usr/share/omarchy"
+    let panel = kernel_text("$base/shell/plugins/panels/power/Panel.qml", 131072, false) ?? ""
+    panel.contains("batteryInfo.limit_supported")
+}
+
+priv fn shell(b: Battery, time: str, controls: bool) -> str {
+    let pct = if b.percentage is .Some(p) { "$p%" } else { "" }
+    let rate = if b.rate_w is .Some(w) { "${watts(w)}W" } else { "" }
+    let size = if b.full_wh is .Some(f) { "${f.to_u64()}Wh" } else { "" }
+    let out = "percentage\t$pct\nstate\t${b.state}\nrate\t$rate\nsize\t$size\ntime\t$time\n"
+    if controls && b.health_percent is .Some(h) { out.push("health\t$h%\n") }
+    if b.cycles is .Some(n) { out.push("cycles\t$n\n") }
+    if b.threshold_end.is_some() { out.push("threshold\t${threshold(b)}\n") }
+    if controls {
+        if b.limit_supported {
+            let state = if b.threshold_end.is_some() { "on" } else { "off" }
+            let limit = b.threshold_end ?? 80
+            out.push("limit_supported\t1\nlimit_state\t$state\nlimit_mode\tthreshold\nlimit_end\t$limit\n")
+        } else {
+            out.push("limit_supported\t0\n")
+        }
+    }
+    out
+}
+
+priv fn human(b: Battery, loc: Locale, time: str) -> str {
+    let pct = if b.percentage is .Some(p) { number(loc, "$p") } else { "?" }
+    let parts: Vec<str> = [label(loc, "statusLabel", "Battery %1%", pct)]
+    let idle = (b.rate_w ?? 0.0) <= 0.2
+    let full = b.state == "fully-charged" || (b.ac_online && (b.percentage ?? 0) >= 100 && (b.state != "discharging" || idle))
+    if b.state == "holding" {
+        parts.push(label(loc, "holdingAt", "Holding at %1", number(loc, threshold(b))))
+    } else if full {
+        parts.push(label(loc, "fullyCharged", "Fully charged", ""))
+    } else if !time.is_empty() {
+        if b.state == "charging" {
+            parts.push(label(loc, "toFull", "%1 to full", time))
+        } else {
+            parts.push(label(loc, "timeLeft", "%1 left", time))
+        }
+    }
+    let power: Vec<str> = []
+    if !full && b.state != "holding" && !idle {
+        let arrow = if b.state == "charging" { "" } else { "" }
+        let rate = number(loc, watts(b.rate_w ?? 0.0))
+        power.push("$arrow ${rate}W")
+    }
+    if b.full_wh is .Some(size) && size >= 1.0 {
+        let wh = number(loc, "${size.to_u64()}")
+        power.push("${wh}Wh")
+    }
+    if !power.is_empty() { parts.push(std.text.join(power, " / ")) }
+    let line = std.text.join(parts, "  ·  ")
+    "$line\n"
+}
+
+pub fn render(b: Battery, panel: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    let loc = locale()
+    let time = duration(loc, b.minutes)
+    if panel { shell(b, time, charge_panel()) } else { human(b, loc, time) }
+}

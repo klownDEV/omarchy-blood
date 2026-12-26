@@ -1,0 +1,57 @@
+namespace omarchy_blood
+
+test "CPU activity uses deltas without double counting guest time" {
+    let .Some(a) = cpu_ticks("cpu  10 5 5 100 0 0 0 0 0 0") else { assert false; return }
+    let .Some(b) = cpu_ticks("cpu  20 5 5 120 10 0 0 0 10 0") else { assert false; return }
+    assert cpu_percent(a, b) == .Some(25.0)
+    assert b.bar_total == 170 && b.idle == 120
+    assert cpu_percent(b, a).is_none()
+    assert cpu_percent(a, a).is_none()
+}
+
+test "counter resets and falling iowait do not invent a reading" {
+    let .Some(a) = cpu_ticks("cpu 100 10 50 120 12") else { assert false; return }
+    let .Some(b) = cpu_ticks("cpu 140 10 50 150 10") else { assert false; return }
+    let .Some(c) = cpu_ticks("cpu 1 1 1 200 50") else { assert false; return }
+    assert cpu_percent(a, b).is_none()
+    assert cpu_percent(a, c).is_none()
+}
+
+test "CPU usage is bounded for varying intervals" (seed: u64) {
+    let busy = seed % 1001
+    let idle = (seed / 7) % 1200
+    let .Some(a) = cpu_ticks("cpu 0 0 0 0") else { assert false; return }
+    let .Some(b) = cpu_ticks("cpu $busy 0 0 $idle") else { assert false; return }
+    let answer = cpu_percent(a, b)
+    if busy + idle == 0 { assert answer.is_none(); return }
+    let .Some(pct) = answer else { assert false; return }
+    assert pct >= 0.0 && pct <= 100.0
+    if busy == 0 { assert pct == 0.0 }
+    if idle == 0 { assert pct == 100.0 }
+}
+
+test "only a valid aggregate CPU row is accepted" {
+    for line in ["", "cpu0 1 2 3 4", "cpu 1 2 3", "cpu 1 x 3 4", "cpu 1 -2 3 4",
+                 "cpu 1 2 3 18446744073709551615", "cpu 1 2 3 4 5 6 7 8 9 10 11"] {
+        assert cpu_ticks(line).is_none()
+    }
+}
+
+test "available RAM includes reclaimable memory" {
+    let text = "MemTotal: 4096 kB\nMemFree: 64 kB\nMemAvailable: 1024 kB\nSwapTotal: 16 kB\nSwapFree: 5 kB\n"
+    let .Some(m) = memory_info(text) else { assert false; return }
+    assert m.total - m.available == 3072
+    assert m.swap_used == .Some(11)
+    for bad in ["MemTotal: 1 kB\n", "MemTotal: 0 kB\nMemAvailable: 0 kB",
+                "MemTotal: 64 MB\nMemAvailable: 1 kB", "MemTotal: 1 kB\nMemAvailable: 2 kB"] {
+        assert memory_info(bad).is_none()
+    }
+}
+
+test "temperature inputs are signed millidegrees" {
+    assert millidegrees("56750") == .Some(56.75)
+    assert millidegrees("-1000") == .Some(-1.0)
+    for invalid in ["", "unknown", "72 C", "-2147483648", "255000"] {
+        assert millidegrees(invalid).is_none()
+    }
+}

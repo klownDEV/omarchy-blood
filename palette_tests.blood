@@ -1,0 +1,45 @@
+namespace omarchy_blood
+
+test "opaque contrast spans one to twenty one" {
+    let black = Rgb { r: 0, g: 0, b: 0 }
+    let white = Rgb { r: 255, g: 255, b: 255 }
+    assert contrast(white, black) == 21.0
+    assert contrast(black, white) == 21.0
+    assert contrast(black, black) == 1.0
+}
+
+test "color encoding round trips and contrast is symmetric" (seed: u64) {
+    let a = Rgb { r: (seed % 256).to_u8(), g: (seed % 119).to_u8(), b: (seed % 239).to_u8() }
+    let b = Rgb { r: 12, g: 143, b: 225 }
+    let .Some(decoded) = parse_color(hex_color(a)) else { assert false; return }
+    assert decoded.r == a.r && decoded.g == a.g && decoded.b == a.b
+    let ratio = contrast(a, b)
+    assert ratio >= 1.0 && ratio <= 21.0
+    assert ratio == contrast(b, a)
+}
+
+test "blend bounds and invalid inputs" {
+    assert blend("#ff0000", "#0000FF", 0.5) == .Some("#800080")
+    assert blend("#ff0000", "#0000ff", 1.01).is_none()
+    assert blend("#123", "#000000", 0.5).is_none()
+    assert parse_color("#ffffff00").is_none()
+}
+
+test "legacy names and optional gradients" {
+    let input = "fg='#ffffff'\nbg='#000000'\naccent='#8844cc'\n"
+    let .Some(p) = palette_from(input, false) else { assert false; return }
+    assert expand_template(p, "{{ foreground_strip }}") == .Some("ffffff")
+    assert expand_template(p, "{{ gradient_start absent accent }}") == .Some("#8844cc")
+    assert expand_template(p, "{{ hypr_gradient absent rgba(112233ee) }}") == .Some("\"rgba(112233ee)\"")
+    assert expand_template(p, "{{ mix_strip bg fg 0.2 }}") == .Some("333333")
+    assert expand_template(p, "{{ mix_rgb bg fg 20 }}") == .Some("51,51,51")
+    assert expand_template(p, "{{ mix bg fg 101% }}") == .Some("#ffffff")
+    assert expand_template(p, "literal {{ missing }}").is_none()
+}
+
+test "never interpret a border as program text" {
+    let input = "background='#000000'\nforeground='#ffffff'\nhyprland_active_border="
+    assert palette_from("${input}'#ff0000 -45deg #0000ff'", false).is_some()
+    assert palette_from("${input}'#ff0000 #0000ff 45deg 90deg'", false).is_none()
+    assert palette_from("${input}'rgba(bad); something'", false).is_none()
+}

@@ -1,0 +1,43 @@
+namespace omarchy_blood
+
+test "discharge ETA rounds to the nearest minute" {
+    assert estimate("discharging", .Some(8.0), .Some(15.0), .None, .None) == .Some(113)
+    assert estimate("discharging", .Some(0.2), .Some(15.0), .None, .None).is_none()
+    assert estimate("discharging", .Some(1.0), .Some(0.0), .None, .None).is_none()
+}
+
+test "charging respects the selected battery limit" {
+    assert estimate("charging", .Some(10.0), .Some(35.0), .Some(50.0), .Some(80)) == .Some(30)
+    assert estimate("charging", .Some(10.0), .Some(41.0), .Some(50.0), .Some(80)).is_none()
+    assert estimate("charging", .Some(10.0), .Some(35.0), .None, .None).is_none()
+}
+
+test "idle readings do not invent a countdown" {
+    for s in ["holding", "fully-charged", "pending-charge", "unknown"] {
+        assert estimate(s, .Some(5.0), .Some(15.0), .Some(30.0), .None).is_none()
+    }
+}
+
+test "holding requires AC and a configured threshold" {
+    assert state_of("Not charging", true, .Some(80), .Some(80), .Some(0.0)) == "holding"
+    assert state_of("Not charging", false, .Some(80), .Some(80), .Some(0.0)) == "pending-charge"
+    assert state_of("Full", true, .Some(80), .None, .Some(0.0)) == "fully-charged"
+    assert state_of("Charging", true, .Some(80), .Some(80), .Some(0.2)) == "holding"
+    assert state_of("Charging", true, .Some(80), .Some(80), .Some(1.0)) == "charging"
+}
+
+test "a device battery is never the system battery" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sys/mouse")?
+        std.sys.write_text("/sys/mouse/type", "Battery\n")?
+        std.sys.write_text("/sys/mouse/scope", "Device\n")?
+        assert detect("/sys")?.is_none()
+    }
+}
+
+test "higher draw cannot increase time remaining" (seed: u64) {
+    let watts = (seed % 100 + 1).to_f64()
+    let a = estimate("discharging", .Some(watts), .Some(40.0), .None, .None)
+    let b = estimate("discharging", .Some(watts + 1.0), .Some(40.0), .None, .None)
+    assert (a ?? 0) >= (b ?? 0)
+}

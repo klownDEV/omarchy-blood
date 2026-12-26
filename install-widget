@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Run as the desktop user, never from a package installation hook.
+set -euo pipefail
+cd -- "$(dirname -- "$0")"
+usage='Usage: install-widget [watts | system]'
+if (( $# > 1 )); then echo "$usage" >&2; exit 2; fi
+case "${1-watts}" in
+  watts) id=klowndev.watts; source_dir=.; component=Watts ;;
+  system) id=klowndev.system; source_dir=widgets/system; component=Activity ;;
+  --help|-h) echo "$usage"; exit 0 ;;
+  *) echo "$usage" >&2; exit 2 ;;
+esac
+target="$HOME/.config/omarchy/plugins/$id"
+if (( EUID == 0 )); then
+  echo 'Run this as your regular Omarchy user.' >&2
+  exit 1
+fi
+if [[ -e "$target" || -L "$target" ]]; then
+  echo "Already installed. To replace it, run: omarchy plugin remove $id" >&2
+  exit 1
+fi
+for command in omarchy-blood omarchy-plugin-validate omarchy-shell omarchy-plugin-enable; do
+  command -v "$command" >/dev/null || { echo "Missing command: $command" >&2; exit 1; }
+done
+omarchy-blood --version
+if [[ $id == klowndev.system ]] && ! omarchy-blood system --help 2>/dev/null | grep -q -- '--watch'; then
+  echo "Install the matching omarchy-blood CLI with system monitoring support first." >&2
+  exit 1
+fi
+omarchy-shell shell ping >/dev/null
+mkdir -p -- "$(dirname -- "$target")"
+stage=$(mktemp -d "$HOME/.config/omarchy/plugins/.$id.XXXXXX")
+cleanup() {
+  if [[ -d "$stage" ]]; then
+    rm -f -- "$stage/manifest.json" "$stage/$component.js" "$stage/$component.qml"
+    rmdir -- "$stage"
+  fi
+}
+trap cleanup EXIT
+install -m644 "$source_dir/manifest.json" "$source_dir/$component.js" "$source_dir/$component.qml" "$stage/"
+omarchy-plugin-validate "$stage"
+mv -Tn -- "$stage" "$target"
+if [[ -d "$stage" ]]; then
+  echo "Another plugin appeared at $target. Nothing was overwritten." >&2
+  exit 1
+fi
+omarchy-shell shell rescanPlugins >/dev/null
+for attempt in {1..30}; do
+  result=$(omarchy-plugin-enable "$id" --section right 2>&1) && { echo "$result"; exit 0; }
+  [[ $result == *"not known"* ]] || break
+  sleep 0.1
+done
+echo "$result" >&2
+echo "Files installed. Retry with: omarchy plugin enable $id --section right" >&2
+exit 1

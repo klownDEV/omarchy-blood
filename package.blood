@@ -1,0 +1,6 @@
+Package {
+    name: "omarchy_blood"
+    version: "0.6.0"
+    entry: "omarchy_blood.main"
+    toolchain: "0.0.23"
+}

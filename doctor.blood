@@ -1,0 +1,214 @@
+namespace omarchy_blood
+
+priv const DOCTOR_HELP: str = "Usage: omarchy-blood doctor [--json] [--strict]\nCheck desktop tools, local packages, Hyprland errors, root space and failed services.\nRead only. Raw errors, package details and service names stay out of the report.\n--strict returns 1 for any check needing review or unavailable.\n"
+
+// Match the space required by Omarchy's update preflight. Compare in MiB
+// without rounding up near the threshold.
+priv const UPDATE_SPACE_MIB: u64 = 10240
+
+@derive(std.Json)
+pub struct DoctorCheck {
+    pub id: str
+    pub status: str
+    pub value: Option<u64>
+}
+
+@derive(std.Json)
+pub struct DoctorReport {
+    pub passed: u64
+    pub review: u64
+    pub unavailable: u64
+    pub minimum_free_mib: u64
+    pub missing_tools: Vec<str>
+    pub checks: Vec<DoctorCheck>
+}
+
+// Only run fixed tools from absolute PATH entries. Do not execute anything
+// from the current directory just because PATH includes a blank component.
+priv fn doctor_tool(path: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in path.split(":") {
+        if !dir.starts_with("/") { continue }
+        let file = std.path.join(dir, name)
+        let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(file)) ?? continue
+        if info.kind == .File && info.mode & 73u16 != 0u16 { return .Some(move file) }
+    }
+    .None
+}
+
+priv fn doctor_read(program: Option<str>, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let path = program ?? return .None
+    let cmd = std.sys.command(path)
+    for word in args { std.sys.arg(mut cmd, word) }
+    cmd.timeout_ns = 1500000000
+    cmd.stderr = .Null
+    let output = std.sys.Process.run(cmd) ?? return .None
+    if output.stdout.len() > 1048576 { return .None }
+    .Some(output.stdout.clone())
+}
+
+// The local database check also detects missing dependencies. Discard both
+// output streams at the child boundary. A nonzero result needs local review.
+priv fn package_check(program: Option<str>) -> str needs { std.sys.Process } {
+    let path = program ?? return "unavailable"
+    let cmd = std.sys.command(path)
+    std.sys.arg(mut cmd, "--database")
+    std.sys.arg(mut cmd, "--check")
+    std.sys.arg(mut cmd, "--quiet")
+    cmd.timeout_ns = 5000000000
+    cmd.stderr = .Null
+    cmd.stdout = .Null
+    let output = std.sys.Process.run_status(cmd) ?? return "unavailable"
+    if output.timed_out { return "unavailable" }
+    match output.status {
+        .Code { code: 0 } => "ok",
+        .Code { code: 1 } => "review",
+        _ => "unavailable",
+    }
+}
+
+priv fn config_error_count(raw: Option<str>) -> Option<u64> {
+    let text = raw ?? return .None
+    let cursor = std.json.Cursor.new(text)
+    let count: u64 = 0
+    loop {
+        let next = cursor.next_elem() ?? return .None
+        let .Some(item) = next else { break }
+        let message = item.as_str() ?? return .None
+        if !message.trim().is_empty() { count += 1 }
+    }
+    if !cursor.at_end() { return .None }
+    .Some(count)
+}
+
+priv fn root_space_mib(raw: Option<str>) -> Option<u64> {
+    let text = raw ?? return .None
+    let lines = text.trim().split("\n")
+    if lines.len() != 2 { return .None }
+    let field = lines[1].trim()
+    if field.starts_with("-") {
+        // Reserved blocks can leave an unprivileged user below zero.
+        let _ = std.num.parse_u64(field[1..]) ?? return .None
+        return .Some(0)
+    }
+    let bytes = std.num.parse_u64(field) ?? return .None
+    .Some(bytes / 1048576)
+}
+
+priv fn failed_service_count(raw: Option<str>) -> Option<u64> {
+    let text = raw ?? return .None
+    let count: u64 = 0
+    for line in text.lines() {
+        let fields = line.split_whitespace()
+        if fields.is_empty() { continue }
+        if fields.len() < 4 || !fields[0].ends_with(".service") || fields[2] != "failed" { return .None }
+        count += 1
+    }
+    .Some(count)
+}
+
+priv fn failed_services(program: Option<str>, scope: str) -> Option<u64> needs { std.sys.Process } {
+    failed_service_count(doctor_read(program, [scope.clone(), "--no-pager", "--no-legend", "--plain",
+        "--full", "list-units", "--type=service", "--state=failed"]))
+}
+
+priv fn measured_check(id: str, value: Option<u64>) -> DoctorCheck {
+    let status = "unavailable"
+    if value is .Some(n) {
+        let good = if id == "root_free_mib" { n >= UPDATE_SPACE_MIB } else { n == 0 }
+        status = if good { "ok" } else { "review" }
+    }
+    DoctorCheck { id: id.clone(), status: move status, value: value }
+}
+
+priv fn doctor_report(path: str) -> DoctorReport needs { std.sys.Fs, std.sys.Process } {
+    let tools: Map<str, str> = Map.new()
+    let missing: Vec<str> = []
+    for name in ["omarchy", "hyprctl", "pacman", "df", "systemctl"] {
+        if doctor_tool(path, name) is .Some(file) { tools.insert(name.clone(), move file) }
+        else { missing.push(name.clone()) }
+    }
+    let checks: Vec<DoctorCheck> = []
+    checks.push(measured_check("tools", .Some(missing.len())))
+    checks.push(DoctorCheck { id: "packages", status: package_check(tools.lookup("pacman")), value: .None })
+    let errors = config_error_count(doctor_read(tools.lookup("hyprctl"), ["-j", "configerrors"]))
+    checks.push(measured_check("hyprland_errors", errors))
+    let space = root_space_mib(doctor_read(tools.lookup("df"), ["--output=avail", "--block-size=1", "/"]))
+    checks.push(measured_check("root_free_mib", space))
+    checks.push(measured_check("system_services", failed_services(tools.lookup("systemctl"), "--system")))
+    checks.push(measured_check("user_services", failed_services(tools.lookup("systemctl"), "--user")))
+    let passed: u64 = 0
+    let review: u64 = 0
+    for check in checks {
+        if check.status == "ok" { passed += 1 }
+        else if check.status == "review" { review += 1 }
+    }
+    DoctorReport {
+        passed: passed, review: review, unavailable: checks.len() - passed - review,
+        minimum_free_mib: UPDATE_SPACE_MIB, missing_tools: move missing, checks: move checks,
+    }
+}
+
+priv fn doctor_hint(id: str, unavailable: bool) -> str {
+    match id {
+        "tools" => "Check PATH and restore the missing tools.",
+        "packages" => "Review pacman -Dk locally for missing dependencies or conflicts.",
+        "hyprland_errors" => "In a running Hyprland session, inspect hyprctl configerrors.",
+        "root_free_mib" => if unavailable { "Check the root filesystem with df -h /." }
+                          else { "Make sure at least 10 GiB is available on / before updating Omarchy." },
+        "system_services" => "Inspect systemctl --system --failed --type=service.",
+        _ => "Inspect systemctl --user --failed --type=service from your desktop session.",
+    }
+}
+
+priv fn doctor_text(report: DoctorReport) -> str {
+    let out = "Blood Doctor   ${report.passed} passed   ${report.review} to review   ${report.unavailable} unavailable\n"
+    for check in report.checks {
+        let label = match check.id {
+            "tools" => "Desktop tools",
+            "packages" => "Package consistency",
+            "hyprland_errors" => "Hyprland configuration errors",
+            "root_free_mib" => "Root space",
+            "system_services" => "Failed system services",
+            _ => "Failed user services",
+        }
+        let status = std.text.upper(check.status)
+        out.push("[$status] $label")
+        if check.id == "tools" {
+            if !report.missing_tools.is_empty() {
+                let names = std.text.join(report.missing_tools, ", ")
+                out.push("   Missing: $names")
+            }
+        } else if check.value is .Some(n) {
+            if check.id == "root_free_mib" { out.push("   $n MiB available (target ${report.minimum_free_mib} MiB)") }
+            else { out.push("   $n") }
+        }
+        out.push("\n")
+        if check.status != "ok" {
+            let hint = doctor_hint(check.id, check.status == "unavailable")
+            out.push("  $hint\n")
+        }
+    }
+    out
+}
+
+pub fn doctor_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let strict = false
+    let json = false
+    for i in 1..args.len() {
+        let arg = args[i]
+        if arg == "--json" && !json { json = true }
+        else if arg == "--strict" && !strict { strict = true }
+        else if arg == "-h" || arg == "--help" {
+            std.sys.Stdio.write_out(DOCTOR_HELP)?
+            return 0
+        } else {
+            std.sys.Stdio.eprintln(DOCTOR_HELP.trim())
+            return 2
+        }
+    }
+    let report = doctor_report(std.sys.Env.var("PATH") ?? "")
+    if json { std.sys.Stdio.write_out("${std.json.encode(report)}\n")? }
+    else { std.sys.Stdio.write_out(doctor_text(report))? }
+    if strict && (report.review > 0 || report.unavailable > 0) { return 1 }
+    0
+}

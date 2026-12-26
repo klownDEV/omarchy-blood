@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="36" viewBox="0 0 960 36">
+  <defs>
+    <linearGradient id="trace">
+      <stop stop-color="#f34055" stop-opacity="0"/>
+      <stop offset=".45" stop-color="#f34055"/>
+      <stop offset=".55" stop-color="#f34055"/>
+      <stop offset="1" stop-color="#f34055" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <path fill="none" stroke="url(#trace)" stroke-width="2" stroke-linejoin="round"
+        d="M0 19H417l5-4 5 4h28l6-6 7 11 8-21 10 30 7-19 6 5h34l5-4 5 4h417"/>
+</svg>

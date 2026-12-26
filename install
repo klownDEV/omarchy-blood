@@ -1,0 +1,340 @@
+#!/usr/bin/python3 -I
+"""Install a verified portable archive or a local build for the current user."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent
+CLI = "bin/omarchy-blood"
+REMOVE = "bin/omarchy-blood-uninstall"
+STUDIO = "bin/omarchy-blood-studio"
+DESKTOP = "share/applications/omarchy-blood-studio.desktop"
+ICON = "share/icons/hicolor/scalable/apps/omarchy-blood-studio.svg"
+RECEIPT = "share/omarchy-blood/install.json"
+BASE = {CLI, REMOVE}
+FULL = BASE | {STUDIO, DESKTOP, ICON}
+WIDGETS = {
+    "klowndev.watts": ("", "Watts"),
+    "klowndev.system": ("widgets/system", "Activity"),
+}
+COMPILER = "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz"
+COMPILER_SHA256 = "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+
+
+class Problem(Exception):
+    pass
+
+
+def read(path, limit=32 * 1024 * 1024):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+        raise Problem(f"Expected a regular file for {path.name}. Check the archive or destination.")
+    return path.read_bytes()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def inspect_path(home, path):
+    for parent in path.relative_to(home).parents:
+        folder = home / parent
+        if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+            raise Problem("Refusing to follow a linked or invalid installation directory.")
+    if path.is_symlink():
+        raise Problem(f"Refusing to follow a link at {path.name}.")
+
+
+def receipt(home):
+    path = home / ".local" / RECEIPT
+    inspect_path(home, path)
+    if not path.exists():
+        return {}, {}
+    try:
+        record = json.loads(read(path, 8192))
+        files, widgets = record["files"], record["widgets"]
+        if (record["format"] == 1 and isinstance(files, dict) and set(files) in (BASE, FULL)
+                and isinstance(widgets, dict) and set(widgets) == set(WIDGETS)
+                and all(re.fullmatch("[0-9a-f]{64}", s) for s in [*files.values(), *widgets.values()])):
+            return files, widgets
+    except (ValueError, KeyError, TypeError, RecursionError):
+        pass
+    raise Problem("Invalid installation receipt. Nothing was changed.")
+
+
+def preflight(home, old, targets):
+    for name in sorted(targets):
+        path = home / ".local" / name
+        inspect_path(home, path)
+        if path.exists() and (name not in old or digest(read(path)) != old[name]):
+            raise Problem(f"Keeping an unmanaged or modified file at ~/.local/{name}. Move it aside first.")
+
+
+def fingerprint(folder, component):
+    names = {"manifest.json", component + ".qml", component + ".js"}
+    return digest("".join(digest(read(folder / name, 1048576)) for name in sorted(names)).encode())
+
+
+def remove_widgets(home, recorded, args):
+    pending = []
+    for key, (_, component) in WIDGETS.items():
+        folder = home / ".config/omarchy/plugins" / key
+        inspect_path(home, folder)
+        if not folder.exists():
+            continue
+        if not args.widgets:
+            raise Problem(f"Found {key}. Remove it with Omarchy or rerun the uninstaller with --widgets.")
+        if (not folder.is_dir() or {p.name for p in folder.iterdir()} !=
+                {"manifest.json", component + ".qml", component + ".js"} or
+                fingerprint(folder, component) != recorded[key]):
+            raise Problem(f"Keeping modified widget {key}. Review it in Omarchy first.")
+        pending.append(key)
+    for key in pending:
+        print(f"Remove {key} via Omarchy")
+        if not args.dry_run:
+            result = subprocess.run(["omarchy", "plugin", "remove", key, "--yes"],
+                                    capture_output=True, timeout=30)
+            if result.returncode or (home / ".config/omarchy/plugins" / key).exists():
+                raise Problem(f"Could not remove {key}. The programs remain installed.")
+
+
+def write_file(path, data, mode, replace):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".omarchy-blood-", delete=False) as tmp:
+        stage = Path(tmp.name)
+        try:
+            tmp.write(data)
+            tmp.flush()
+            os.fchmod(tmp.fileno(), mode)
+            if replace:
+                os.replace(stage, path)
+            else:
+                os.link(stage, path)
+        finally:
+            stage.unlink(missing_ok=True)
+
+
+def apply(home, changes):
+    # All names are constants. Keep rollback data in memory until the receipt
+    # has been written last. No user paths go into the receipt.
+    undo = []
+    created = []
+    try:
+        for name, data in changes.items():
+            path = home / ".local" / name
+            prev = (read(path), stat.S_IMODE(path.stat().st_mode)) if path.exists() else None
+            if data is None:
+                if prev is None:
+                    continue
+                path.unlink()
+            else:
+                for parent in reversed(path.parents):
+                    if parent.is_relative_to(home) and not parent.exists():
+                        parent.mkdir()
+                        created.append(parent)
+                mode = 0o600 if name == RECEIPT else 0o755 if name.startswith("bin/") else 0o644
+                write_file(path, data, mode, prev is not None)
+            undo.append((path, prev))
+    except BaseException:
+        for path, prev in reversed(undo):
+            if prev is None:
+                path.unlink(missing_ok=True)
+            else:
+                write_file(path, *prev, replace=path.exists())
+        for folder in reversed(created):
+            if folder.is_dir() and not any(folder.iterdir()):
+                folder.rmdir()
+        raise
+
+
+def dependencies(studio, source, fetch, args):
+    packages = ["glibc"]
+    if studio:
+        packages += ["qt6-base", "qt6-declarative", "qt6-svg", "qt6-wayland", "gcc-libs", "libglvnd"]
+    if source:
+        packages.append("make")
+        if fetch:
+            packages += ["curl", "tar"]
+        if not (ROOT / "build/tools/bin/clang").is_file() and not shutil.which("clang"):
+            packages.append("clang")
+        if studio:
+            packages.append("gcc")
+    if not shutil.which("pacman"):
+        if args.deps:
+            raise Problem("Automatic dependencies require Omarchy and pacman.")
+        return
+
+    def missing():
+        return [name for name in packages if subprocess.run(
+            ["pacman", "-Q", "--", name], capture_output=True, timeout=10).returncode]
+
+    needed = missing()
+    if needed:
+        print("Missing Arch packages: " + " ".join(needed))
+        if args.dry_run:
+            return
+        if not args.deps:
+            raise Problem("Rerun ./install with --deps to install the missing packages via Omarchy.")
+        if not shutil.which("omarchy"):
+            raise Problem("Missing Omarchy. Install the listed dependencies with your package manager.")
+        if subprocess.run(["omarchy", "pkg", "add", *needed]).returncode or missing():
+            raise Problem("Package setup failed. The application was not installed.")
+
+
+def build(studio, fetch):
+    env = os.environ.copy()
+    with tempfile.TemporaryDirectory(prefix="omarchy-blood-build-") as work:
+        if fetch:
+            archive = Path(work) / "compiler.tar.gz"
+            download = ["curl", "-q", "--proto", "=https", "-fsSL", "--retry", "2",
+                        "--max-time", "180", "--max-filesize", "134322005", "-o", archive, COMPILER]
+            if subprocess.run(download).returncode:
+                raise Problem("Could not download Blood. Check connectivity or install Blood 0.0.23 locally.")
+            checksum = hashlib.sha256()
+            with archive.open("rb") as stream:
+                for block in iter(lambda: stream.read(1024 * 1024), b""):
+                    checksum.update(block)
+            if checksum.hexdigest() != COMPILER_SHA256:
+                raise Problem("Blood archive checksum mismatch. The compiler was not extracted.")
+            if subprocess.run(["tar", "-xzf", archive, "-C", work]).returncode:
+                raise Problem("Could not extract the verified compiler.")
+            env.update(PATH=work + os.pathsep + env["PATH"], XDG_CACHE_HOME=work + "/cache")
+        if subprocess.run(["make", "studio" if studio else "build"], cwd=ROOT, env=env).returncode:
+            raise Problem("Build failed. No application files were installed.")
+
+
+def runtime(program, argument, version=None):
+    # Exercise the actual dynamic loader, Qt plugins and QML imports in a clean
+    # environment. No display, settings, network or running shell is required.
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(PATH="/usr/bin:/bin", HOME=tmp, XDG_RUNTIME_DIR=tmp, XDG_CONFIG_HOME=tmp,
+                   XDG_CACHE_HOME=tmp, LC_ALL="C.UTF-8")
+        try:
+            result = subprocess.run([program, argument], env=env, cwd=tmp, timeout=15, capture_output=True)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return result.returncode == 0 and (version is None or result.stdout == f"omarchy-blood {version}\n".encode())
+
+
+def install(home, old, args):
+    source = (ROOT / "package.blood").is_file() and (ROOT / "Makefile").is_file()
+    studio = args.studio or (not args.cli and (ROOT / "omarchy-blood-studio").is_file())
+    if not source and studio and not (ROOT / "omarchy-blood-studio").is_file():
+        raise Problem("This archive contains the CLI only. Use the Studio archive for both programs.")
+    fetch = source and not (ROOT / "build/tools/blood/blood").is_file() and not shutil.which("blood")
+    if fetch:
+        if sys.platform != "linux" or os.uname().machine != "x86_64":
+            raise Problem("Install Blood 0.0.23 for this platform before building.")
+        if not (args.deps or args.dry_run):
+            raise Problem("Install Blood 0.0.23 or use --deps to download it for this build.")
+        print("Fetch and verify Blood 0.0.23 from GitHub for this build only (128 MiB).")
+    names = FULL if studio else BASE
+    if not old.keys() <= names:
+        raise Problem("Studio is already installed. Use a Studio build or uninstall it first.")
+    preflight(home, old, names)
+    print("Install " + ("CLI and Studio" if studio else "CLI") + " under ~/.local")
+    dependencies(studio, source, fetch, args)
+    if args.dry_run:
+        for name in sorted(names | {RECEIPT}):
+            print("  ~/.local/" + name)
+        return
+    if source:
+        build(studio, fetch)
+    binary = ROOT / "build" if source else ROOT
+    version = json.loads(read(ROOT / "manifest.json", 16384))["version"]
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise Problem("Invalid version in the application manifest.")
+    files = {CLI: read(binary / "omarchy-blood"), REMOVE: read(ROOT / "install")}
+    if not runtime(binary / "omarchy-blood", "--version", version):
+        raise Problem("CLI startup failed. Check the archive version, CPU architecture and glibc.")
+    if studio:
+        minimum = (subprocess.check_output(["qmake6", "-query", "QT_VERSION"]).decode().rsplit(".", 1)[0]
+                   if source else read(ROOT / "studio-qt.txt", 64).decode().strip())
+        if not re.fullmatch(r"6\.[0-9]+", minimum):
+            raise Problem("Invalid Studio Qt version. Check the archive.")
+        files[STUDIO] = read(binary / "omarchy-blood-studio")
+        if not runtime(binary / "omarchy-blood-studio", "--check-runtime"):
+            raise Problem(f"Studio needs Qt {minimum} or newer with Quick, Controls, Layouts and SVG. "
+                          "Update Omarchy, build locally or use ./install --cli.")
+        assets = ROOT / "studio" if source else ROOT
+        files[DESKTOP] = read(assets / "omarchy-blood-studio.desktop")
+        files[ICON] = read(assets / ("studio.svg" if source else "omarchy-blood-studio.svg"))
+    record = {"format": 1, "version": version, "files": {k: digest(v) for k, v in files.items()},
+              "widgets": {key: fingerprint(ROOT / folder, name) for key, (folder, name) in WIDGETS.items()}}
+    files[RECEIPT] = (json.dumps(record, sort_keys=True) + "\n").encode()
+    preflight(home, old, names)
+    apply(home, files)
+    print(f"Installed Omarchy Blood {version}. Run ~/.local/bin/omarchy-blood --help")
+    if studio:
+        print("Open Omarchy Blood Studio from the launcher or run ~/.local/bin/omarchy-blood-studio")
+    if str(home / ".local/bin") not in os.get_exec_path():
+        print("Add ~/.local/bin to your session PATH to use short commands, launcher entries and widgets.")
+    print("Remove with ~/.local/bin/omarchy-blood-uninstall")
+
+
+def uninstall(home, old, widgets, args):
+    if not old:
+        print("No managed installation found. Nothing was changed.")
+        return
+    preflight(home, old, old)
+    remove_widgets(home, widgets, args)
+    if args.dry_run:
+        for name in sorted(set(old) | {RECEIPT}):
+            print("Remove ~/.local/" + name)
+        return
+    preflight(home, old, old)
+    apply(home, dict.fromkeys([*old, RECEIPT]))
+    folder = (home / ".local" / RECEIPT).parent
+    if not any(folder.iterdir()):
+        folder.rmdir()
+    print("Omarchy Blood removed. Personal profiles and system packages were kept.")
+
+
+def main():
+    uninstaller = Path(__file__).name == "omarchy-blood-uninstall"
+    text = "Remove unchanged Omarchy Blood files for the current user." if uninstaller else __doc__
+    parser = argparse.ArgumentParser(description=text, allow_abbrev=False)
+    if not uninstaller:
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument("--cli", action="store_true", help="install the CLI only")
+        mode.add_argument("--studio", action="store_true", help="require both the CLI and Studio")
+        mode.add_argument("--uninstall", action="store_true", help="remove unchanged managed files")
+        parser.add_argument("--deps", action="store_true", help="install missing Arch packages and fetch a temporary pinned compiler if needed for a source build")
+    parser.add_argument("--dry-run", action="store_true", help="list planned changes without writing files")
+    parser.add_argument("--widgets", action="store_true", help="also remove matching widgets when uninstalling")
+    args = parser.parse_args()
+    remove = uninstaller or args.uninstall
+    if not uninstaller and ((remove and args.deps) or (args.widgets and not remove)):
+        parser.error("Use --widgets only with uninstall and --deps only with install.")
+    home = Path(os.environ.get("HOME", ""))
+    if os.geteuid() == 0 or not home.is_absolute() or home == Path("/") or not home.is_dir():
+        raise Problem("Run as a regular desktop user with an absolute HOME.")
+    lock = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Problem("Another setup is running. Please retry when it finishes.") from None
+        old, widgets = receipt(home)
+        if remove:
+            uninstall(home, old, widgets, args)
+        else:
+            install(home, old, args)
+    finally:
+        os.close(lock)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Problem as error:
+        sys.exit(str(error))
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        sys.exit("Setup failed. Check dependencies, permissions and archive integrity.")

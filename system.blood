@@ -1,0 +1,215 @@
+namespace omarchy_blood
+
+// Virtual files can report a size of zero. Read bounded chunks and keep
+// only the first line of /proc/stat, never the per-CPU or interrupt tables.
+pub fn kernel_text(path: str, limit: u64, first_line: bool) -> Option<str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    while bytes.len() <= limit {
+        let start = bytes.len()
+        let n = std.sys.Fs.read_some_max(fd, mut bytes, limit + 1 - start) ?? return .None
+        if n == 0 { break }
+        if first_line {
+            for i in start..bytes.len() {
+                if bytes.view_of()[i] == 10 {
+                    return .Some(std.text.from_utf8_slice(bytes.view_of()[..i]) ?? return .None)
+                }
+            }
+        }
+    }
+    if bytes.len() > limit { return .None }
+    .Some(bytes.to_str() ?? return .None)
+}
+
+@derive(Copy)
+pub struct CpuTicks {
+    pub idle: u64
+    pub bar_total: u64
+    busy: u64
+    quiet: u64
+}
+
+pub fn cpu_ticks(line: str) -> Option<CpuTicks> {
+    let parts = line.split_whitespace()
+    if parts.len() < 5 || parts.len() > 11 || parts[0] != "cpu" { return .None }
+    let total: u64 = 0
+    let busy: u64 = 0
+    let idle: u64 = 0
+    let wait: u64 = 0
+    for i in 1..parts.len() {
+        let n = std.num.parse_u64(parts[i]) ?? return .None
+        if n > std.u64.MAX - total { return .None }
+        total += n
+        // The Omarchy bar sums every field. For interval percentages,
+        // guest and guest_nice are already included in user and nice.
+        if i == 4 { idle = n }
+        else if i == 5 { wait = n }
+        else if i <= 8 { busy += n }
+    }
+    .Some(CpuTicks { idle: idle, bar_total: total, busy: busy, quiet: idle + wait })
+}
+
+pub fn cpu_percent(before: CpuTicks, after: CpuTicks) -> Option<f64> {
+    if after.busy < before.busy || after.idle < before.idle ||
+       after.quiet - after.idle < before.quiet - before.idle {
+        return .None
+    }
+    let work = after.busy - before.busy
+    let ticks = work + (after.quiet - before.quiet)
+    if ticks == 0 { return .None }
+    .Some(100.0 * (work.to_f64() / ticks.to_f64()))
+}
+
+@derive(Copy)
+pub struct Memory {
+    pub total: u64
+    pub available: u64
+    pub swap_total: Option<u64>
+    pub swap_used: Option<u64>
+}
+
+priv fn kib(line: str) -> Option<u64> {
+    let words = line.split_whitespace()
+    if words.len() != 3 || words[2] != "kB" { return .None }
+    let n = std.num.parse_u64(words[1]) ?? return .None
+    if n > 9007199254740991 { return .None }
+    .Some(n)
+}
+
+pub fn memory_info(text: str) -> Option<Memory> {
+    let total: Option<u64> = .None
+    let available: Option<u64> = .None
+    let swap: Option<u64> = .None
+    let free_swap: Option<u64> = .None
+    for line in text.lines() {
+        if line.starts_with("MemTotal:") {
+            if total.is_some() { return .None }
+            total = .Some(kib(line) ?? return .None)
+        } else if line.starts_with("MemAvailable:") {
+            if available.is_some() { return .None }
+            available = .Some(kib(line) ?? return .None)
+        } else if line.starts_with("SwapTotal:") { swap = kib(line) }
+        else if line.starts_with("SwapFree:") { free_swap = kib(line) }
+    }
+    let size = total ?? return .None
+    let avail = available ?? return .None
+    if size == 0 || avail > size { return .None }
+    let used: Option<u64> = .None
+    if swap is .Some(s) && free_swap is .Some(f) && f <= s { used = .Some(s - f) }
+    .Some(Memory { total: size, available: avail, swap_total: swap, swap_used: used })
+}
+
+priv fn load_number(text: str) -> Option<f64> {
+    if text.is_empty() || text.len() > 16 || text.starts_with(".") || text.ends_with(".") { return .None }
+    let dot = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 46 && !dot { dot = true }
+        else if !std.text.is_ascii_digit(c) { return .None }
+    }
+    .Some(std.num.parse_f64(text) ?? return .None)
+}
+
+@derive(std.Json)
+priv struct SystemReading {
+    cpu_percent: Option<f64>
+    temperature_c: Option<f64>
+    temperature_control: bool
+    memory_total_kib: u64
+    memory_available_kib: u64
+    memory_used_kib: u64
+    memory_percent: f64
+    swap_total_kib: Option<u64>
+    swap_used_kib: Option<u64>
+    load_1: Option<f64>
+    load_5: Option<f64>
+    load_15: Option<f64>
+}
+
+priv fn fmt(value: f64, places: u64) -> str {
+    std.text.fmt_f64_fixed_ties_even(value, places)
+}
+
+priv fn show_value(value: Option<f64>, places: u64, unit: str) -> str {
+    if value is .Some(v) { return "${fmt(v, places)}$unit" }
+    "—"
+}
+
+priv fn system_output(root: str, mode: str, before: CpuTicks, now: CpuTicks) -> Option<str> needs { std.sys.Fs } {
+    let mem = memory_info(kernel_text("$root/proc/meminfo", 65536, false) ?? return .None) ?? return .None
+    let used = mem.total - mem.available
+    let percent = (used.to_f64() / mem.total.to_f64()) * 100.0
+    let usage = cpu_percent(before, now)
+    let used_gib = fmt(used.to_f64() / 1048576.0, 1)
+    if mode == "--shell" {
+        let cpu = if usage is .Some(n) { "${fmt(n, 0)}%" } else { "" }
+        return .Some("cpu\t$cpu\nmemory\t${used_gib}GB / ${fmt(mem.total.to_f64() / 1048576.0, 0)}GB\n")
+    }
+    // Ignore the task counts and last PID at the end of loadavg.
+    let loads = (kernel_text("$root/proc/loadavg", 256, true) ?? "").split_whitespace()
+    let one = loads.get_cloned(0) ?? ""
+    let first = load_number(one)
+    if mode == "--bar-widget" {
+        if first.is_none() { return .None }
+        return .Some("cpu\t${now.idle}\t${now.bar_total}\nmemory\t${fmt(percent, 2)}\nload\t$one\n")
+    }
+    let temp = cpu_temperature(root)
+    let data = SystemReading {
+        cpu_percent: usage, temperature_c: temp.celsius, temperature_control: temp.control,
+        memory_total_kib: mem.total, memory_available_kib: mem.available,
+        memory_used_kib: used, memory_percent: percent,
+        swap_total_kib: mem.swap_total, swap_used_kib: mem.swap_used,
+        load_1: first, load_5: load_number(loads.get_cloned(1) ?? ""),
+        load_15: load_number(loads.get_cloned(2) ?? ""),
+    }
+    if mode == "--json" || mode == "--watch" { return .Some("${std.json.encode(data)}\n") }
+    let cpu = show_value(usage, 1, "%")
+    let heat = show_value(temp.celsius, 1, " °C")
+    let kind = if temp.control { "Tctl" } else { "CPU" }
+    let capacity = fmt(mem.total.to_f64() / 1048576.0, 1)
+    let load = show_value(data.load_1, 2, "")
+    .Some("CPU $cpu  ·  $kind $heat  ·  RAM $used_gib / $capacity GiB  ·  Load 1m $load\n")
+}
+
+priv const SYSTEM_HELP: str = "Usage: omarchy-blood system [--json | --watch | --shell | --bar-widget]\n--watch streams one JSON object per second. Stop with Ctrl+C.\n"
+
+priv fn read_cpu(root: str) -> Option<CpuTicks> needs { std.sys.Fs } {
+    cpu_ticks(kernel_text("$root/proc/stat", 1024, true) ?? return .None)
+}
+
+pub fn system_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let mode = args.get_cloned(1) ?? ""
+    if args.len() == 2 && (mode == "--help" || mode == "-h") {
+        std.sys.Stdio.write_out(SYSTEM_HELP)?
+        return 0
+    }
+    let known = mode == "--json" || mode == "--shell" || mode == "--bar-widget" || mode == "--watch"
+    if args.len() > 2 || (args.len() == 2 && !known) {
+        std.sys.Stdio.eprintln(SYSTEM_HELP.trim())
+        return 2
+    }
+    let root = std.sys.Env.var("OMARCHY_BLOOD_SYSTEM_ROOT") ?? ""
+    if !root.is_empty() && !root.starts_with("/") {
+        std.sys.Stdio.eprintln("omarchy-blood: system data root must be absolute")
+        return 1
+    }
+    let previous = read_cpu(root) ?? {
+        std.sys.Stdio.eprintln("omarchy-blood: cannot read CPU counters")
+        return 1
+    }
+    if mode != "--bar-widget" { std.time.sleep(std.time.millis(200)) }
+    loop {
+        let current = previous
+        if mode != "--bar-widget" {
+            current = read_cpu(root) ?? break
+        }
+        let result = system_output(root, mode, previous, current) ?? break
+        std.sys.Stdio.write_out(result)?
+        if mode != "--watch" { return 0 }
+        previous = current
+        std.time.sleep(std.time.millis(1000))
+    }
+    std.sys.Stdio.eprintln("omarchy-blood: missing or invalid system counters")
+    1
+}

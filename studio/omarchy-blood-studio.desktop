@@ -1,0 +1,31 @@
+[Desktop Entry]
+Type=Application
+Name=Omarchy Blood Studio
+Name[sv]=Omarchy Blood Studio
+Comment=Check desktop health, inspect shortcuts and explore Omarchy commands, activity, power, themes and displays
+Comment[sv]=Kontrollera skrivbordet och granska genvägar, kommandon, aktivitet, batteri, teman och skärmar
+Exec=omarchy-blood-studio
+Icon=omarchy-blood-studio
+Terminal=false
+Categories=Utility;
+Actions=System;Commands;Shortcuts;Doctor;
+
+[Desktop Action System]
+Name=System activity
+Name[sv]=Systemaktivitet
+Exec=omarchy-blood-studio --system
+
+[Desktop Action Commands]
+Name=Search commands
+Name[sv]=Sök kommandon
+Exec=omarchy-blood-studio --commands
+
+[Desktop Action Shortcuts]
+Name=Shortcut Inspector
+Name[sv]=Granska genvägar
+Exec=omarchy-blood-studio --shortcuts
+
+[Desktop Action Doctor]
+Name=Blood Doctor
+Name[sv]=Blood Doctor
+Exec=omarchy-blood-studio --doctor

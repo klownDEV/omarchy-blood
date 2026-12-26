@@ -1,0 +1,175 @@
+namespace omarchy_blood
+
+// Preserve the shape and order used by Omarchy's commands --json. Only the
+// comment preamble is data. Never load a script into an interpreter.
+@derive(std.Json)
+pub struct CommandEntry {
+    pub route: str
+    pub binary: str
+    pub group: str
+    pub name: str
+    pub summary: str
+    pub requires_sudo: bool
+    pub hidden: bool
+    pub args: str
+    pub examples: Vec<str>
+    pub aliases: Vec<str>
+    pub filename_route: str
+    pub routes: Vec<str>
+}
+
+priv fn pipe_list(text: str, exclude: str) -> Vec<str> {
+    let list: Vec<str> = []
+    for item in text.split("|") {
+        let s = item.trim()
+        if !s.is_empty() && s != exclude { list.push(move s) }
+    }
+    list
+}
+
+priv fn plain_metadata(s: str) -> bool {
+    // Terminal escapes and bidirectional overrides have no place in a
+    // command name or example, even when rendered as plain text in Qt.
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c == 1564 || c == 8206 || c == 8207 ||
+           (c >= 8232 && c <= 8238) || (c >= 8294 && c <= 8297) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn command_record(binary: str, header: str) -> Option<CommandEntry> {
+    let stem = binary.strip_prefix("omarchy-") ?? return .None
+    if !safe_name(stem) { return .None }
+    let full = stem.replace("-", " ")
+    let filename_route = "omarchy $full"
+    let group = stem.clone()
+    let name = ""
+    if stem.contains("-") {
+        let pair = stem.split_once("-") ?? return .None
+        group = pair.before.clone()
+        name = pair.after.replace("-", " ")
+    }
+    let summary = ""
+    let fallback = ""
+    let args = ""
+    let subcommands: Vec<str> = []
+    let examples: Vec<str> = []
+    let aliases_text = ""
+    let sudo = false
+    let hidden = false
+    let n: u64 = 0
+    for line in header.lines() {
+        n += 1
+        if n > 80 { break }
+        let raw = line.trim()
+        if raw.is_empty() || (n == 1 && raw.starts_with("#!")) { continue }
+        let comment = (raw.strip_prefix("#") ?? break).trim().replace("\t", " ")
+        if !plain_metadata(comment) { return .None }
+        if !comment.starts_with("omarchy:") {
+            if fallback.is_empty() { fallback = comment.clone() }
+            continue
+        }
+        let pair = comment[8..].split_once("=") ?? continue
+        match pair.before {
+            "group" => { if !pair.after.is_empty() { group = pair.after.clone() } },
+            "name" => { name = pair.after.clone() },
+            "summary" => { summary = pair.after.clone() },
+            "args" => { args = pair.after.clone() },
+            "subcommand" => {
+                let sub = pair.after.split_once(" — ") ?? continue
+                subcommands.push(sub.before.clone())
+            },
+            "alias" | "aliases" => { aliases_text = pair.after.clone() },
+            "examples" => { examples = pipe_list(pair.after, "") },
+            "hidden" => { hidden = pair.after == "true" },
+            "requires-sudo" => { sudo = pair.after == "true" },
+            _ => {},
+        }
+    }
+    if summary.is_empty() {
+        summary = if fallback.is_empty() { "Run the $full command" } else { fallback.clone() }
+    }
+    if args.is_empty() { args = std.text.join(subcommands, " | ") }
+    let route = if name.is_empty() { "omarchy $group" } else { "omarchy $group $name" }
+    let aliases = pipe_list(aliases_text, route)
+    let routes: Vec<str> = [route.clone()]
+    if filename_route != route { routes.push(filename_route.clone()) }
+    for a in aliases { if !routes.contains(a) { routes.push(a.clone()) } }
+    routes.sort()
+    .Some(CommandEntry {
+        route: move route, binary: binary.clone(), group: move group, name: move name,
+        summary: move summary, requires_sudo: sudo, hidden: hidden,
+        args: move args, examples: move examples, aliases: move aliases,
+        filename_route: move filename_route, routes: move routes,
+    })
+}
+
+priv fn command_header(path: str) -> Option<str> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    let info = std.sys.Fs.stat_fd(fd) ?? return .None
+    if info.kind != .File || info.mode & 73u16 == 0u16 { return .None }
+    let data = std.bytes.Bytes.new()
+    let start: u64 = 0
+    let lines: u64 = 0
+    let in_comment = false
+    // Stop before decoding the body, even if it is binary. Never accept a
+    // truncated header that might omit the hidden or requires-sudo flag.
+    while data.len() < 32768 {
+        let before = data.len()
+        let n = std.sys.Fs.read_some_max(fd, mut data, 4096) ?? return .None
+        if n == 0 { return .Some(data.to_str() ?? return .None) }
+        for i in before..data.len() {
+            let b = data.view_of()[i]
+            if b == 10 {
+                lines += 1
+                start = i + 1
+                in_comment = false
+                if lines == 80 {
+                    return .Some(std.text.from_utf8_slice(data.view_of()[..start]) ?? return .None)
+                }
+            } else if !in_comment && b != 32 && b != 9 && b != 13 {
+                if b != 35 {
+                    if start == 0 { return .None }
+                    return .Some(std.text.from_utf8_slice(data.view_of()[..start]) ?? return .None)
+                }
+                in_comment = true
+            }
+        }
+    }
+    .None
+}
+
+pub fn command_catalog(base: str, all: bool) -> Option<Vec<CommandEntry>> needs { std.sys.Fs } {
+    let dir = "$base/bin"
+    let commands: Vec<CommandEntry> = []
+    let budget: u64 = 0
+    for entry in std.sys.Fs.list(dir) ?? return .None {
+        let file = entry.name
+        if !file.starts_with("omarchy-") || !safe_name(file) { continue }
+        let path = "$dir/$file"
+        if entry.kind == .Symlink {
+            // Arch packages link the stock entries to namesakes in /usr/bin.
+            // Do not follow a link to an unrelated file or another directory.
+            let target = std.sys.Fs.resolve(path) ?? continue
+            if target != "/usr/bin/$file" { continue }
+            path = move target
+        } else if entry.kind != .File { continue }
+        let header = command_header(path) ?? continue
+        let record = command_record(file, header) ?? continue
+        if !all && record.hidden { continue }
+        budget += header.len()
+        if commands.len() >= 4096 || budget > 4194304 { return .None }
+        commands.push(move record)
+    }
+    commands.sort_by(|a, b| {
+        if a.route < b.route { return .Less }
+        if a.route > b.route { return .Greater }
+        if a.binary < b.binary { return .Less }
+        if a.binary > b.binary { return .Greater }
+        .Equal
+    })
+    .Some(move commands)
+}

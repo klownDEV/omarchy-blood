@@ -1,0 +1,36 @@
+namespace omarchy_blood
+
+test "doctor counts configuration error lines without retaining the messages" {
+    assert config_error_count(.Some("[]\n")) == .Some(0)
+    assert config_error_count(.Some("[\"bad setting\",\"\",\"another error\"]")) == .Some(2)
+    assert config_error_count(.Some("[] trailing")).is_none()
+    assert config_error_count(.Some("[null]")).is_none()
+    assert config_error_count(.Some("{}")).is_none()
+    assert config_error_count(.Some("")).is_none()
+    assert config_error_count(.None).is_none()
+}
+
+test "doctor space check never rounds up to the update threshold" {
+    let edge = root_space_mib(.Some("Avail\n 10737418240\n"))
+    let below = root_space_mib(.Some("Tillgängligt\n 10737418239\n"))
+    assert edge == .Some(10240)
+    assert below == .Some(10239)
+    assert measured_check("root_free_mib", edge).status == "ok"
+    assert measured_check("root_free_mib", below).status == "review"
+    assert root_space_mib(.Some("Available\n -123\n")) == .Some(0)
+    assert root_space_mib(.Some("Available\n99999999999999999999999")).is_none()
+    assert root_space_mib(.Some("Avail\n10G\n")).is_none()
+    assert root_space_mib(.Some("Avail\n10\n20\n")).is_none()
+    assert root_space_mib(.None).is_none()
+}
+
+test "doctor rejects unfamiliar service output instead of reporting success" {
+    assert failed_service_count(.Some("")) == .Some(0)
+    assert failed_service_count(.Some("sample.service loaded failed failed Demo\n")) == .Some(1)
+    assert failed_service_count(.Some("sample.service loaded active running Demo")).is_none()
+    assert failed_service_count(.Some("sample.timer loaded failed failed Demo")).is_none()
+    assert failed_service_count(.Some("Unexpected error")).is_none()
+    assert measured_check("user_services", .None).status == "unavailable"
+    assert measured_check("user_services", .Some(0)).status == "ok"
+    assert measured_check("user_services", .Some(2)).status == "review"
+}

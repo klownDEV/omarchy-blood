@@ -1,0 +1,86 @@
+namespace omarchy_blood
+
+// Keep sensor names and paths private. Prefer a CPU package or die over
+// a single core. AMD's control value can include a fan-control offset.
+@derive(Copy)
+pub struct Temperature {
+    pub celsius: Option<f64>
+    pub control: bool
+}
+
+priv fn numbered(name: str, prefix: str) -> bool {
+    if !name.starts_with(prefix) || name.len() <= prefix.len() || name.len() > prefix.len() + 6 {
+        return false
+    }
+    for i in prefix.len()..name.len() {
+        if !std.text.is_ascii_digit(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn sensor_field(path: str) -> str needs { std.sys.Fs } {
+    (kernel_text(path, 128, false) ?? "").trim()
+}
+
+pub fn millidegrees(text: str) -> Option<f64> {
+    let m = std.num.parse_i64(text) ?? return .None
+    if m < -40000 || m > 150000 { return .None }
+    .Some(m.to_f64() / 1000.0)
+}
+
+priv fn sensor_rank(chip: str, label: str) -> u64 {
+    if chip == "coretemp" {
+        if numbered(label, "Package id ") { return 4 }
+        if numbered(label, "Core ") { return 2 }
+    } else {
+        if label == "Tdie" { return 4 }
+        if numbered(label, "Tccd") { return 2 }
+        if label == "Tctl" { return 1 }
+    }
+    0
+}
+
+pub fn cpu_temperature(root: str) -> Temperature needs { std.sys.Fs } {
+    let base = "$root/sys/class"
+    let best: Option<f64> = .None
+    let rank: u64 = 0
+    let chips = std.sys.Fs.list("$base/hwmon") ?? []
+    for chip in chips {
+        if !numbered(chip.name, "hwmon") { continue }
+        let dir = "$base/hwmon/${chip.name}"
+        let driver = sensor_field("$dir/name")
+        if driver != "coretemp" && driver != "k10temp" && driver != "zenpower" { continue }
+        let entries = std.sys.Fs.list(dir) ?? continue
+        for entry in entries {
+            let key = entry.name.strip_suffix("_input") ?? continue
+            if !numbered(key, "temp") { continue }
+            let prefix = "$dir/$key"
+            let priority = sensor_rank(driver, sensor_field("${prefix}_label"))
+            if priority == 0 || priority < rank { continue }
+            if sensor_field("${prefix}_fault") == "1" || sensor_field("${prefix}_enable") == "0" { continue }
+            let value = millidegrees(sensor_field("${prefix}_input")) ?? continue
+            if priority > rank || value > (best ?? -41.0) {
+                best = .Some(value)
+                rank = priority
+            }
+        }
+    }
+    if rank < 4 {
+        let zones = std.sys.Fs.list("$base/thermal") ?? []
+        for zone in zones {
+            if !numbered(zone.name, "thermal_zone") { continue }
+            let dir = "$base/thermal/${zone.name}"
+            let kind = sensor_field("$dir/type")
+            if kind != "x86_pkg_temp" && kind != "cpu-thermal" && kind != "cpu_thermal" &&
+               kind != "cpu-thermal-zone" && !numbered(kind, "cpu-thermal") {
+                continue
+            }
+            let value = millidegrees(sensor_field("$dir/temp")) ?? continue
+            if rank < 3 || value > (best ?? -41.0) {
+                best = .Some(value)
+                rank = 3
+            }
+        }
+    }
+    Temperature { celsius: best, control: rank == 1 }
+}

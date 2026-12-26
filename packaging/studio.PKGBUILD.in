@@ -1,0 +1,33 @@
+# Local companion package. The CLI and widgets stay in omarchy-blood.
+pkgname=omarchy-blood-studio
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Qt Quick dashboard for Omarchy Blood'
+arch=('x86_64')
+url='https://github.com/klownDEV/omarchy-blood'
+license=('MIT')
+depends=('qt6-base>=@QT_SERIES@' 'qt6-declarative>=@QT_SERIES@' 'qt6-svg' 'qt6-wayland' 'gcc-libs' 'glibc' 'libglvnd')
+optdepends=('omarchy: command catalog, stock palettes and desktop integration' 'hyprland: displays, shortcuts and configuration checks')
+options=('!debug' '!strip')
+source=("omarchy-blood-$pkgver-studio-linux-$CARCH.tar.gz")
+sha256sums=('@SHA256@')
+
+check() {
+  cd "$srcdir/omarchy-blood-$pkgver"
+  test -x "$pkgname"
+  ./"$pkgname" --check-runtime
+  grep -Fx "Exec=$pkgname --system" "$pkgname.desktop"
+  grep -Fx "Exec=$pkgname --commands" "$pkgname.desktop"
+  grep -Fx "Exec=$pkgname --shortcuts" "$pkgname.desktop"
+  grep -Fx "Exec=$pkgname --doctor" "$pkgname.desktop"
+}
+
+package() {
+  # Only needed at runtime. Both packages can be built before installation.
+  depends+=("omarchy-blood=$pkgver")
+  cd "$srcdir/omarchy-blood-$pkgver"
+  install -Dm755 "$pkgname" "$pkgdir/usr/bin/$pkgname"
+  install -Dm644 "$pkgname.desktop" "$pkgdir/usr/share/applications/$pkgname.desktop"
+  install -Dm644 "$pkgname.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$pkgname.svg"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

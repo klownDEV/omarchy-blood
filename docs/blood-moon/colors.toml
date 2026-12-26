@@ -1,0 +1,31 @@
+# Blood Moon · example palette for the Omarchy Blood preview
+mode = "dark"
+accent = "#ff5468"
+selection = "#512434"
+muted = "#59404b"
+
+background = "#150f16"
+dark_background = "#100b11"
+darker_background = "#0c080d"
+lighter_background = "#251923"
+
+foreground = "#f8e6e3"
+dark_foreground = "#967b86"
+light_foreground = "#ffece6"
+bright_foreground = "#fff7ed"
+
+red = "#f34055"
+green = "#7ec7a1"
+yellow = "#ffb179"
+blue = "#91a4eb"
+magenta = "#e282ba"
+cyan = "#67c7c8"
+orange = "#ff7955"
+brown = "#ab7060"
+
+bright_red = "#ff6875"
+bright_green = "#a9e3b2"
+bright_yellow = "#ffd295"
+bright_blue = "#b1bdff"
+bright_magenta = "#ffa4cd"
+bright_cyan = "#92e9dd"

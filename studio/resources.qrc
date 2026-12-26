@@ -1,0 +1,12 @@
+<RCC>
+  <qresource prefix="/">
+    <file>Main.qml</file>
+    <file>CommandView.qml</file>
+    <file>SearchBar.qml</file>
+    <file>ShortcutView.qml</file>
+    <file>DoctorView.qml</file>
+    <file>SystemView.qml</file>
+    <file>i18n/sv.json</file>
+    <file>studio.svg</file>
+  </qresource>
+</RCC>

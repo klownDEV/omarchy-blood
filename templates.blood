@@ -1,0 +1,149 @@
+namespace omarchy_blood
+
+priv fn decimal_text(text: str) -> bool {
+    if text.is_empty() || text.len() > 20 || text.starts_with(".") || text.ends_with(".") { return false }
+    let dot = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == 46 && !dot { dot = true }
+        else if !std.text.is_ascii_digit(c) { return false }
+    }
+    true
+}
+
+priv fn amount(text: str) -> Option<f64> {
+    let digits = text.strip_suffix("%") ?? text.clone()
+    if !decimal_text(digits) { return .None }
+    let v = std.num.parse_f64(digits) ?? return .None
+    if text.ends_with("%") || v > 1.0 { v = v / 100.0 }
+    .Some(std.num.min(v, 1.0))
+}
+
+priv fn gradient_hex(s: str) -> Option<str> {
+    let color = std.text.ascii_lower_str(s)
+    if color.starts_with("0x") && color.len() == 10 {
+        let raw = std.enc.hex_decode_vec(color[2..]) ?? return .None
+        if raw.len() != 4 { return .None }
+        return .Some("#${s[4..]}")
+    }
+    let hex = ""
+    if s.starts_with("#") {
+        hex = s[1..].clone()
+    } else if (color.starts_with("rgb(") || color.starts_with("rgba(")) && s.ends_with(")") {
+        let start = if color.starts_with("rgba(") { 5 } else { 4 }
+        hex = s[start..s.len() - 1].clone()
+        if hex.contains(",") {
+            let parts = hex.split(",")
+            if parts.len() != 3 && parts.len() != 4 { return .None }
+            if parts.len() == 4 && !decimal_text(parts[3]) { return .None }
+            let bytes: Vec<u8> = []
+            for i in 0..3 {
+                if !decimal_text(parts[i]) || parts[i].contains(".") { return .None }
+                let n = std.num.parse_u64(parts[i]) ?? return .None
+                bytes.push(std.num.min(n, 255).to_u8())
+            }
+            return .Some("#${std.enc.hex_str(bytes)}")
+        }
+    } else {
+        return .None
+    }
+    if hex.len() != 6 && hex.len() != 8 { return .None }
+    let raw = std.enc.hex_decode_vec(hex) ?? return .None
+    if raw.len() != 3 && raw.len() != 4 { return .None }
+    .Some("#${hex[..6]}")
+}
+
+priv struct Gradient { colors: Vec<str>, angle: str }
+
+priv fn parse_gradient(p: Map<str, str>, spec: str) -> Option<Gradient> {
+    let colors: Vec<str> = []
+    let angle = ""
+    for item in spec.split_whitespace() {
+        if item.ends_with("deg") {
+            if !angle.is_empty() { return .None }
+            angle = item.strip_suffix("deg") ?? return .None
+            if !decimal_text(angle.strip_prefix("-") ?? angle.clone()) { return .None }
+        } else {
+            let value = p.get(item) ?? item.clone()
+            if gradient_hex(value).is_none() || colors.len() >= 16 { return .None }
+            colors.push(move value)
+        }
+    }
+    if colors.is_empty() { return .None }
+    .Some(Gradient { colors: move colors, angle: move angle })
+}
+
+pub fn valid_borders(p: Map<str, str>) -> bool {
+    for k in ["hyprland_active_border", "hyprland_inactive_border"] {
+        if p.lookup(k) is .Some(spec) && parse_gradient(p, spec).is_none() { return false }
+    }
+    true
+}
+
+priv fn gradient_token(p: Map<str, str>, words: Vec<str>) -> Option<str> {
+    let fallback = words.get_cloned(2) ?? words[1].clone()
+    let spec = p.get(words[1]) ?? p.get(fallback) ?? fallback
+    let g = parse_gradient(p, spec) ?? return .None
+    if words[0] == "gradient_start" { return gradient_hex(g.colors[0]) }
+    if words[0] == "shell_gradient" {
+        let value = std.text.join(g.colors, " ")
+        if !g.angle.is_empty() { value.push(" ${g.angle}deg") }
+        return .Some(move value)
+    }
+    if words[0] != "hypr_gradient" { return .None }
+    if g.colors.len() == 1 { return .Some("\"${g.colors[0]}\"") }
+    let joined = std.text.join(g.colors, "\", \"")
+    let value = "{ colors = { \"$joined\" }"
+    if !g.angle.is_empty() { value.push(", angle = ${g.angle}") }
+    value.push(" }")
+    .Some(move value)
+}
+
+priv fn format_color(value: str, op: str) -> Option<str> {
+    if op.ends_with("_strip") { return .Some(value.strip_prefix("#") ?? value.clone()) }
+    if op.ends_with("_rgb") {
+        let rgb = parse_color(value) ?? return .None
+        return .Some("${rgb.r},${rgb.g},${rgb.b}")
+    }
+    .Some(value.clone())
+}
+
+priv fn resolve_token(p: Map<str, str>, token: str) -> Option<str> {
+    let words = token.split_whitespace()
+    if words.len() == 1 {
+        let key = words[0]
+        if p.lookup(key) is .Some(v) { return .Some(move v) }
+        let base = key.strip_suffix("_strip") ?? key.strip_suffix("_rgb") ?? return .None
+        let value = p.get(base) ?? return .None
+        return format_color(value, key)
+    }
+    if words.len() == 2 || words.len() == 3 { return gradient_token(p, words) }
+    if words.len() != 4 { return .None }
+    let op = words[0]
+    if op != "mix" && op != "mix_strip" && op != "mix_rgb" { return .None }
+    let a = p.get(words[1]) ?? return .None
+    let b = p.get(words[2]) ?? return .None
+    let ratio = amount(words[3]) ?? return .None
+    let value = blend(a, b, ratio) ?? return .None
+    format_color(value, op)
+}
+
+// A missing token fails the whole operation before any output is written.
+// Never recursively expand text from a palette or execute a template.
+pub fn expand_template(p: Map<str, str>, template: str) -> Option<str> {
+    let out = ""
+    let pos: u64 = 0
+    while pos < template.len() {
+        let open = template.find_from("{{", pos) ?? break
+        let close = template.find_from("}}", open + 2) ?? return .None
+        if close - open > 512 { return .None }
+        let token = template[open + 2..close]
+        let value = resolve_token(p, token) ?? return .None
+        out.push(template[pos..open])
+        out.push(value)
+        if out.len() > 4194304 { return .None }
+        pos = close + 2
+    }
+    out.push(template[pos..])
+    .Some(move out)
+}

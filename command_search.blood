@@ -1,0 +1,203 @@
+namespace omarchy_blood
+
+priv const COMMANDS_HELP: str = "Usage: omarchy-blood commands [--all] [--json] [--] [WORDS...]\n       omarchy-blood commands [--all] --stream\nSearch installed Omarchy metadata without running commands. Hidden entries require --all.\n--stream writes the catalog, then one array of matching indexes per UTF-8 input line.\n"
+
+@derive(std.Json)
+priv struct CommandCatalog {
+    ok: bool
+    commands: Vec<CommandEntry>
+}
+
+priv struct SearchText {
+    routes: str
+    description: str
+    details: str
+}
+
+// Keep translated search terms independent of the current desktop language.
+// Original route names and examples are never translated.
+priv fn search_term(s: str) -> str {
+    match s {
+        "bakgrund" | "bakgrunder" | "bakgrundsbild" | "wallpaper" => "background",
+        "bildskärm" | "skärm" | "skärmar" => "monitor",
+        "ström" | "strömsparläge" => "power",
+        "batteri" => "battery",
+        "ljusstyrka" => "brightness",
+        "volym" => "volume",
+        "ljud" => "audio",
+        "genväg" | "genvägar" | "kortkommando" | "kortkommandon" => "keybinding",
+        "arbetsyta" => "workspace",
+        "skärmdump" => "screenshot",
+        "skärminspelning" => "screenrecording",
+        "tema" | "teman" => "theme",
+        "fönster" => "window",
+        "nätverk" => "network",
+        "tangentbord" => "keyboard",
+        "mus" => "mouse",
+        "uppdatera" | "uppdatering" => "update",
+        "språk" => "language",
+        "tillägg" => "plugin",
+        _ => s.clone(),
+    }
+}
+
+priv fn search_index(commands: Vec<CommandEntry>) -> Vec<SearchText> {
+    let index: Vec<SearchText> = []
+    for c in commands {
+        let routes = std.text.lower(std.text.join(c.routes, " "))
+        routes.push(" ${c.binary}")
+        if c.route.starts_with("omarchy theme bg") { routes.push(" background") }
+        if c.route == "omarchy menu keybindings" { routes.push(" hyprland") }
+        let details = std.text.lower("${c.args} ${std.text.join(c.examples, " ")}")
+        index.push(SearchText {
+            routes: move routes, description: std.text.lower(c.summary), details: move details,
+        })
+    }
+    index
+}
+
+priv fn matching(index: Vec<SearchText>, commands: Vec<CommandEntry>, query: str) -> Vec<u64> {
+    let normalized = std.text.lower(query).replace("starta om", "restart")
+    let words: Vec<str> = []
+    for word in normalized.split_whitespace() { words.push(search_term(word)) }
+    let phrase = std.text.join(words, " ")
+    let exact: Vec<u64> = []
+    let names: Vec<u64> = []
+    let descriptions: Vec<u64> = []
+    let details: Vec<u64> = []
+    for i in 0..commands.len() {
+        if words.is_empty() { exact.push(i); continue }
+        let score: u8 = 3
+        for word in words {
+            if index[i].routes.contains(word) { continue }
+            if index[i].description.contains(word) {
+                if score > 2 { score = 2 }
+            } else if index[i].details.contains(word) { score = 1 }
+            else { score = 0; break }
+        }
+        if score == 0 { continue }
+        if commands[i].route == phrase || commands[i].route.ends_with(" $phrase") ||
+           commands[i].aliases.contains("omarchy $phrase") || commands[i].binary == phrase {
+            exact.push(i)
+        } else if score == 3 { names.push(i) }
+        else if score == 2 { descriptions.push(i) }
+        else { details.push(i) }
+    }
+    for i in names { exact.push(i) }
+    for i in descriptions { exact.push(i) }
+    for i in details { exact.push(i) }
+    exact
+}
+
+pub fn command_matches(commands: Vec<CommandEntry>, query: str) -> Vec<u64> {
+    matching(search_index(commands), commands, query)
+}
+
+priv fn show_commands(commands: Vec<CommandEntry>, verbose: bool) -> str {
+    let text = ""
+    if commands.is_empty() { return "No matching commands.\n" }
+    for c in commands {
+        text.push(c.route)
+        if c.requires_sudo { text.push("  [sudo]") }
+        if verbose {
+            if !c.args.is_empty() { text.push("  ${c.args}") }
+            text.push("\n  ${c.summary}\n")
+            for example in c.examples { text.push("  Example  $example\n") }
+            for alias in c.aliases { text.push("  Alias    $alias\n") }
+            text.push("\n")
+        } else { text.push("\t${c.summary}\n") }
+    }
+    text
+}
+
+priv fn invalid_query() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("omarchy-blood: expected a UTF-8 query up to 1024 bytes")
+    2
+}
+
+// An in-memory session keeps search queries off the process command line.
+// stdin is a byte stream, so both newlines and a split UTF-8 sequence can
+// straddle read boundaries. The answer refers to the initial catalog.
+priv fn search_stream(find: str -> Vec<u64>) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let line = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        if n == 0 && line.is_empty() { return 0 }
+        if n == 0 { buf.push_byte(10) }
+        for b in buf.view_of() {
+            if b != 10 {
+                if line.len() >= 1024 { return invalid_query() }
+                line.push_byte(b)
+                continue
+            }
+            let query = line.to_str() ?? return invalid_query()
+            let matches = find(query)
+            std.sys.Stdio.write_out("${std.json.encode(matches)}\n")?
+            line.clear()
+        }
+        if n == 0 { return 0 }
+    }
+}
+
+pub fn commands_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let all = false
+    let json = false
+    let stream = false
+    let flags = true
+    let query = ""
+    for i in 1..args.len() {
+        let arg = args[i]
+        if flags && arg == "--" { flags = false; continue }
+        if flags && arg.starts_with("-") {
+            if arg == "--all" && !all { all = true }
+            else if arg == "--json" && !json { json = true }
+            else if arg == "--stream" && !stream { stream = true }
+            else if arg == "--help" || arg == "-h" {
+                std.sys.Stdio.write_out(COMMANDS_HELP)?
+                return 0
+            } else {
+                std.sys.Stdio.eprintln(COMMANDS_HELP.trim())
+                return 2
+            }
+        } else {
+            if !query.is_empty() { query.push(" ") }
+            if query.len() + arg.len() > 1024 { return invalid_query() }
+            query.push(arg)
+        }
+    }
+    if stream && (json || !query.is_empty()) {
+        std.sys.Stdio.eprintln(COMMANDS_HELP.trim())
+        return 2
+    }
+    let base = std.sys.Env.var("OMARCHY_PATH") ?? ""
+    if base.is_empty() { base = "/usr/share/omarchy" }
+    let commands = command_catalog(base, all) ?? {
+        std.sys.Stdio.eprintln("omarchy-blood: cannot read the Omarchy command directory or catalog exceeds limits")
+        return 1
+    }
+    if !query.trim().is_empty() {
+        let results: Vec<CommandEntry> = []
+        for i in command_matches(commands, query) { results.push(commands[i].clone()) }
+        commands = move results
+    }
+    if !json && !stream {
+        std.sys.Stdio.write_out(show_commands(commands, !query.trim().is_empty()))?
+        return 0
+    }
+    let catalog = CommandCatalog { ok: true, commands: move commands }
+    let encoded = std.json.encode(catalog)
+    if stream {
+        if encoded.len() > 4194304 {
+            std.sys.Stdio.eprintln("omarchy-blood: command catalog too large for streaming")
+            return 1
+        }
+        std.sys.Stdio.write_out("$encoded\n")?
+        let index = search_index(catalog.commands)
+        return search_stream { query => matching(index, catalog.commands, query) }?
+    }
+    let pretty = std.json.format_pretty(encoded) ?? return 1
+    std.sys.Stdio.write_out("$pretty\n")?
+    0
+}

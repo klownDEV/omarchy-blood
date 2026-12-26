@@ -1,0 +1,295 @@
+namespace omarchy_blood
+
+priv const SHORTCUT_HELP: str = "Usage: omarchy-blood shortcuts [--overlaps | --all] [--search QUERY] [--json] [--stdin]\n       omarchy-blood shortcuts --stream\nCount bindings and possible overlaps. Show key combinations only on request.\n--search matches keys and modifiers. Prefix with = for exact keys, e.g. '=super+s'.\n--stdin reads the plain output of hyprctl binds instead of querying Hyprland.\n--stream writes all groups once, then matching indexes for each input line.\n"
+
+@derive(std.Json)
+pub struct ShortcutGroup {
+    pub chord: str
+    pub event: str
+    pub context: u64
+    pub positions: Vec<u64>
+}
+
+@derive(std.Json)
+pub struct ShortcutReport {
+    pub total: u64
+    pub skipped: u64
+    pub possible_overlaps: u64
+    pub groups: Vec<ShortcutGroup>
+}
+
+// Display keys can already carry modifiers. Require them to agree with the
+// mask and keep hardware keycodes distinct from layout-dependent symbols.
+pub fn shortcut_chord(mask: u64, raw: str, code: str) -> Option<str> {
+    if mask & 77 != mask || raw.len() > 160 { return .None }
+    let parts = raw.split("+")
+    if parts.is_empty() || parts.len() > 5 { return .None }
+    let printed: u64 = 0
+    for i in 0..parts.len()-1 {
+        for word in parts[i].split_whitespace() {
+            let bit: u64 = match std.text.upper(word) {
+                "SUPER" => 64, "SHIFT" => 1, "CTRL" | "CONTROL" => 4, "ALT" => 8,
+                _ => return .None,
+            }
+            if printed & bit != 0 { return .None }
+            printed += bit
+        }
+    }
+    if parts.len() > 1 && (printed == 0 || printed != mask) { return .None }
+    let key = parts[parts.len()-1].trim()
+    let number = std.num.parse_u64(code) ?? return .None
+    if number > 65535 { return .None }
+    if number != 0 { key = "code:$number" }
+    if key.is_empty() || key.len() > 64 { return .None }
+    if key.starts_with("code:") || key.starts_with("mouse:") {
+        let pair = key.split_once(":") ?? return .None
+        let n = std.num.parse_u64(pair.after) ?? return .None
+        if n == 0 || n > 65535 { return .None }
+        key = "${pair.before}:$n"
+    } else {
+        for i in 0..key.len() {
+            let c = key.byte(i)
+            if !std.text.is_ascii_alpha(c) && !std.text.is_ascii_digit(c) && c != 95 { return .None }
+        }
+        if key.len() == 1 { key = std.text.upper(key) }
+    }
+    let items: Vec<str> = []
+    if mask & 64 != 0 { items.push("SUPER") }
+    if mask & 1 != 0 { items.push("SHIFT") }
+    if mask & 4 != 0 { items.push("CTRL") }
+    if mask & 8 != 0 { items.push("ALT") }
+    items.push(move key)
+    .Some(std.text.join(items, " + "))
+}
+
+// Older Hyprland builds append letters to "bind". Newer ones expose a
+// separate flags field. Wildcards and unknown triggers cannot be compared
+// reliably by exact chord, so count them as skipped.
+priv fn shortcut_event(prefix: str, flags: str) -> Option<str> {
+    let event = "press"
+    for i in 4..prefix.len() {
+        let ch = prefix.byte(i)
+        if ch == 114 { event = "release" }
+        else if !"lmendax".contains(prefix[i..i+1]) { return .None }
+    }
+    for raw in flags.split(",") {
+        let flag = raw.trim()
+        match flag {
+            "" | "locked" | "repeat" | "non_consuming" | "auto_consuming" | "transparent" |
+            "dont_inhibit" | "allow_input_capture" | "mouse" => {},
+            "release" | "long_press" | "click" | "drag" => {
+                if event != "press" { return .None }
+                event = flag.clone()
+            },
+            _ => return .None,
+        }
+    }
+    .Some(move event)
+}
+
+priv fn binding_header(line: str) -> bool {
+    if !line.starts_with("bind") || line.len() > 24 { return false }
+    for i in 4..line.len() {
+        if !std.text.is_ascii_alpha(line.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn shortcut_report(text: str, mode: str) -> Option<ShortcutReport> {
+    if text.len() > 4194304 { return .None }
+    let ids: Map<str, u64> = Map.new()
+    let contexts: Map<str, u64> = Map.new()
+    contexts.insert("", 0)
+    let groups: Vec<ShortcutGroup> = []
+    let total: u64 = 0
+    let recognized: u64 = 0
+    let overlaps: u64 = 0
+    let prefix = ""
+    let fields: Map<str, str> = Map.new()
+    let complete = false
+    let invalid = false
+    // A final sentinel flushes the last record, with or without a newline.
+    let input = "$text\nbind"
+    for raw in input.lines() {
+        let line = raw.strip_suffix("\r") ?? raw.clone()
+        if binding_header(line) {
+            let previous = prefix.clone()
+            prefix = line.clone()
+            let record = std.mem.replace(mut fields, Map.new())
+            let bad = invalid
+            complete = false
+            invalid = false
+            if previous.is_empty() { continue }
+            total += 1
+            if total > 8192 { return .None }
+            if bad || (record.get("catchall") ?? "false") != "false" { continue }
+            let event = shortcut_event(previous, record.get("flags") ?? "") ?? continue
+            let mask = std.num.parse_u64(record.get("modmask") ?? continue) ?? continue
+            let chord = shortcut_chord(mask, record.get("key") ?? continue, record.get("keycode") ?? "0") ?? continue
+            let map = record.get("submap") ?? ""
+            if !contexts.contains(map) {
+                let next = contexts.len()
+                contexts.insert(map.clone(), next)
+            }
+            let context = contexts.get(map) ?? continue
+            let signature = "$context/$event/$chord"
+            recognized += 1
+            if ids.lookup(signature) is .Some(i) {
+                if groups[i].positions.len() == 1 { overlaps += 1 }
+                groups[i].positions.push(total)
+            } else {
+                ids.insert(move signature, groups.len())
+                groups.push(ShortcutGroup {
+                    chord: move chord, event: move event, context: context, positions: [total],
+                })
+            }
+            continue
+        }
+        if complete || prefix.is_empty() || !line.starts_with("\t") { continue }
+        // Never retain descriptions, dispatcher names, arguments or Lua.
+        let pair = line[1..].split_once(":") ?? continue
+        match pair.before {
+            "modmask" | "submap" | "key" | "keycode" | "catchall" | "flags" => {
+                if fields.contains(pair.before) || pair.after.len() > 512 { invalid = true; continue }
+                fields.insert(pair.before.clone(), pair.after.trim())
+            },
+            "description" | "dispatcher" | "arg" => { complete = true },
+            _ => {},
+        }
+    }
+    if total == 0 && !text.trim().is_empty() { return .None }
+    let shown: Vec<ShortcutGroup> = []
+    for group in groups {
+        if mode == "--all" || (mode == "--overlaps" && group.positions.len() > 1) {
+            shown.push(group.clone())
+        }
+    }
+    .Some(ShortcutReport {
+        total: total, skipped: total - recognized, possible_overlaps: overlaps, groups: move shown,
+    })
+}
+
+// Match each modifier separately. In particular, a search for S should never
+// match a shortcut just because its modifiers contain SUPER or SHIFT.
+priv fn chord_index(groups: Vec<ShortcutGroup>) -> Vec<Vec<str>> {
+    let rows: Vec<Vec<str>> = []
+    for group in groups { rows.push(std.text.upper(group.chord).split(" + ")) }
+    rows
+}
+
+priv fn shortcut_matches(rows: Vec<Vec<str>>, query: str) -> Vec<u64> {
+    let words: Vec<str> = []
+    let text = query.trim()
+    let exact_only = text.starts_with("=")
+    if exact_only { text = text[1..].trim() }
+    for token in std.text.upper(text).replace("+", " ").split_whitespace() {
+        let word = match token {
+            "WIN" | "META" => "SUPER",
+            "CONTROL" => "CTRL",
+            _ => token.clone(),
+        }
+        if !words.contains(word) { words.push(move word) }
+        if words.len() > 5 { return [] }
+    }
+    if words.is_empty() && !query.trim().is_empty() { return [] }
+    let exact: Vec<u64> = []
+    let partial: Vec<u64> = []
+    for i in 0..rows.len() {
+        let parts = rows[i]
+        let key = parts[parts.len() - 1]
+        let found = true
+        let precise = true
+        for word in words {
+            if parts.contains(word) { continue }
+            if word.len() > 1 && key.contains(word) { precise = false; continue }
+            found = false
+            break
+        }
+        if !found { continue }
+        if precise && parts.len() == words.len() { exact.push(i) }
+        else if !exact_only { partial.push(i) }
+    }
+    for i in partial { exact.push(i) }
+    exact
+}
+
+priv fn shortcuts_text(report: ShortcutReport) -> str {
+    let output = "Bindings  ${report.total}   Possible overlaps  ${report.possible_overlaps}   Skipped  ${report.skipped}\n"
+    for group in report.groups {
+        let places: Vec<str> = []
+        for n in group.positions { places.push("#$n") }
+        let refs = std.text.join(places, ", ")
+        output.push("${group.chord}\t${group.event} · map ${group.context} · $refs\n")
+    }
+    output
+}
+
+priv fn bindings_input(stdin: bool) -> Option<str> needs { std.sys.Process, std.sys.Stdio } {
+    if stdin {
+        let data = std.sys.Stdio.read_all_bytes(4194304) ?? return .None
+        return .Some(data.to_str() ?? return .None)
+    }
+    let cmd = std.sys.command("hyprctl")
+    std.sys.arg(mut cmd, "binds")
+    cmd.timeout_ns = 3000000000
+    cmd.stderr = .Null
+    let response = std.sys.Process.run(cmd) ?? return .None
+    .Some(response.stdout.clone())
+}
+
+pub fn shortcuts_command(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let stdin = false
+    let json = false
+    let stream = false
+    let query = ""
+    let mode = ""
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--stdin" && !stdin { stdin = true }
+        else if arg == "--json" && !json { json = true }
+        else if arg == "--stream" && args.len() == 2 { stream = true }
+        else if arg == "--search" && query.is_empty() && i < args.len() {
+            if args[i].len() > 1024 || args[i].trim().is_empty() || args[i].starts_with("--") {
+                std.sys.Stdio.eprintln(SHORTCUT_HELP.trim())
+                return 2
+            }
+            query = args[i].clone()
+            i += 1
+        }
+        else if (arg == "--overlaps" || arg == "--all") && mode.is_empty() { mode = arg.clone() }
+        else if arg == "--help" || arg == "-h" {
+            std.sys.Stdio.write_out(SHORTCUT_HELP)?
+            return 0
+        } else {
+            std.sys.Stdio.eprintln(SHORTCUT_HELP.trim())
+            return 2
+        }
+    }
+    if stream || (!query.is_empty() && mode.is_empty()) { mode = "--all" }
+    let input = bindings_input(stdin) ?? {
+        std.sys.Stdio.eprintln("omarchy-blood: cannot read shortcuts from hyprctl binds or stdin")
+        return 1
+    }
+    let report = shortcut_report(input, mode) ?? {
+        std.sys.Stdio.eprintln("omarchy-blood: unrecognized or oversized shortcut data")
+        return 1
+    }
+    if stream || !query.is_empty() {
+        let rows = chord_index(report.groups)
+        if stream {
+            std.sys.Stdio.write_out("${std.json.encode(report)}\n")?
+            return search_stream { term => shortcut_matches(rows, term) }?
+        }
+        let filtered: Vec<ShortcutGroup> = []
+        for n in shortcut_matches(rows, query) { filtered.push(report.groups[n].clone()) }
+        report.groups = move filtered
+    }
+    let output = if json { "${std.json.encode(report)}\n" } else { shortcuts_text(report) }
+    std.sys.Stdio.write_out(output)?
+    if !json && !query.is_empty() && report.groups.is_empty() {
+        std.sys.Stdio.write_out("No matching shortcuts.\n")?
+    }
+    0
+}

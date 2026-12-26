@@ -1,0 +1,168 @@
+namespace omarchy_blood
+
+pub const THEME_HELP: str = "Usage: omarchy-blood theme list [--json]\n       omarchy-blood theme catalog\n       omarchy-blood theme preview THEME [--json]\n       omarchy-blood theme colors THEME\n       omarchy-blood theme render THEME TEMPLATE\n       omarchy-blood theme bundle THEME\nTHEME is a stock slug or an explicit path to colors.toml.\nTEMPLATE is a stock filename or a path to a .tpl file.\n"
+
+priv fn load_palette(base: str, name: str) -> Option<Map<str, str>> needs { std.sys.Fs } {
+    let path = if name == "colors.toml" || name.ends_with("/colors.toml") {
+        name.clone()
+    } else {
+        if !safe_name(name) { return .None }
+        "$base/themes/$name/colors.toml"
+    }
+    let dir = std.path.parent(path) ?? "."
+    let text = read_small(path) ?? return .None
+    palette_from(text, std.sys.Fs.exists(std.path.join(dir, "light.mode")) ?? false)
+}
+
+priv fn available(base: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let list = std.sys.Fs.list("$base/themes") ?? return .None
+    let names: Vec<str> = []
+    for entry in list {
+        if safe_name(entry.name) && (std.sys.Fs.exists("$base/themes/${entry.name}/colors.toml") ?? false) {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort()
+    .Some(move names)
+}
+
+@derive(std.Json)
+priv struct Preview {
+    mode: str
+    background: str
+    foreground: str
+    accent: str
+    text_contrast: f64
+    accent_contrast: f64
+    ansi: Vec<str>
+}
+
+priv fn preview(p: Map<str, str>) -> Option<Preview> {
+    let bg = p.get("background") ?? return .None
+    let fg = p.get("foreground") ?? return .None
+    let accent = p.get("accent") ?? p.get("blue") ?? fg.clone()
+    let a = parse_color(bg) ?? return .None
+    let b = parse_color(fg) ?? return .None
+    let c = parse_color(accent) ?? return .None
+    let colors: Vec<str> = []
+    for i in 0..16 { colors.push(p.get("color$i") ?? return .None) }
+    .Some(Preview {
+        mode: p.get("mode") ?? return .None,
+        background: move bg, foreground: move fg, accent: move accent,
+        text_contrast: contrast(a, b), accent_contrast: contrast(a, c), ansi: move colors,
+    })
+}
+
+priv fn preview_text(t: Preview) -> str {
+    let text = std.text.fmt_f64_fixed(t.text_contrast, 2)
+    let accent = std.text.fmt_f64_fixed(t.accent_contrast, 2)
+    let status = if t.text_contrast >= 4.5 { "passes 4.5:1" } else { "below 4.5:1" }
+    let out = "${t.mode}   background ${t.background}   foreground ${t.foreground}   accent ${t.accent}\n"
+    out.push("Contrast   text ${text}:1 ($status)   accent ${accent}:1\n")
+    for i in 0..16 {
+        out.push(t.ansi[i])
+        if i % 8 == 7 { out.push("\n") } else { out.push("  ") }
+    }
+    out
+}
+
+priv fn palette_table(p: Map<str, str>) -> str {
+    let keys: Vec<str> = []
+    for key in p.keys_view() { keys.push(key.clone()) }
+    keys.sort()
+    let out = ""
+    for key in keys {
+        let v = p.get(key) ?? ""
+        out.push("$key\t$v\n")
+    }
+    out
+}
+
+priv fn bundle(base: str, p: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    let files = std.sys.Fs.list("$base/default/themed") ?? return .None
+    let names: Vec<str> = []
+    for file in files {
+        if safe_name(file.name) && file.name.ends_with(".tpl") { names.push(file.name.clone()) }
+    }
+    if names.is_empty() || names.len() > 128 { return .None }
+    names.sort()
+    let outputs: Map<str, str> = Map.new()
+    let total: u64 = 0
+    for name in names {
+        let key = name.strip_suffix(".tpl") ?? return .None
+        if !safe_name(key) { return .None }
+        let source = read_small("$base/default/themed/$name") ?? return .None
+        let rendered = expand_template(p, source) ?? return .None
+        total += rendered.len()
+        if total > 16777216 { return .None }
+        outputs.insert(move key, move rendered)
+    }
+    .Some("${std.json.encode(outputs)}\n")
+}
+
+priv fn theme_output(base: str, args: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    let action = args[1]
+    let name = args.get_cloned(2) ?? ""
+    if action == "catalog" {
+        let names = available(base) ?? return .None
+        if names.len() > 256 { return .None }
+        let catalog: Map<str, Preview> = Map.new()
+        for slug in names {
+            let palette = load_palette(base, slug) ?? continue
+            let info = preview(palette) ?? continue
+            catalog.insert(slug.clone(), move info)
+        }
+        return .Some("${std.json.encode(catalog)}\n")
+    }
+    if action == "list" {
+        let names = available(base) ?? return .None
+        if name == "--json" { return .Some("${std.json.encode(names)}\n") }
+        let list = std.text.join(names, "\n")
+        return .Some("$list\n")
+    }
+    let p = load_palette(base, name) ?? return .None
+    if action == "colors" { return .Some(palette_table(p)) }
+    if action == "bundle" { return bundle(base, p) }
+    if action == "render" {
+        let input = args[3]
+        let path = if input.ends_with(".tpl") && input.contains("/") { input.clone() }
+            else if safe_name(input) {
+                let key = input.strip_suffix(".tpl") ?? input.clone()
+                "$base/default/themed/$key.tpl"
+            } else { return .None }
+        let source = read_small(path) ?? return .None
+        return expand_template(p, source)
+    }
+    let t = preview(p) ?? return .None
+    if args.len() == 4 { return .Some("${std.json.encode(t)}\n") }
+    .Some(preview_text(t))
+}
+
+pub fn theme_command(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let action = args.get_cloned(1) ?? "--help"
+    if action == "--help" || action == "-h" {
+        std.sys.Stdio.write_out(THEME_HELP)?
+        return 0
+    }
+    let n = args.len()
+    let ok = match action {
+        "catalog" => n == 2,
+        "list" => n == 2 || (n == 3 && args[2] == "--json"),
+        "colors" => n == 3,
+        "bundle" => n == 3,
+        "preview" => n == 3 || (n == 4 && args[3] == "--json"),
+        "render" => n == 4,
+        _ => false,
+    }
+    if !ok {
+        std.sys.Stdio.eprintln(THEME_HELP.trim())
+        return 2
+    }
+    let base = std.sys.Env.var("OMARCHY_PATH") ?? "/usr/share/omarchy"
+    let result = theme_output(base, args) ?? {
+        std.sys.Stdio.eprintln("omarchy-blood: missing or invalid palette, template or color token")
+        return 1
+    }
+    std.sys.Stdio.write_out(result)?
+    0
+}

@@ -1,0 +1,33 @@
+# Built by make package from the locally tested portable archive.
+pkgname=omarchy-blood
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Omarchy desktop checks, shortcut inspector, command guide and system tools with optional bar widgets'
+arch=('x86_64')
+url='https://github.com/klownDEV/omarchy-blood'
+license=('MIT')
+depends=('glibc')
+optdepends=('omarchy: command catalog, translated output and optional bar widgets')
+options=('!debug' '!strip')
+source=("$pkgname-$pkgver-linux-$CARCH.tar.gz")
+sha256sums=('@SHA256@')
+
+check() {
+  cd "$srcdir/$pkgname-$pkgver"
+  ./omarchy-blood --version | grep -Fx "$pkgname $pkgver"
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  install -Dm755 omarchy-blood "$pkgdir/usr/bin/omarchy-blood"
+  install -Dm755 install-widget "$pkgdir/usr/share/$pkgname/install-widget"
+  install -Dm644 -t "$pkgdir/usr/share/$pkgname/" manifest.json Watts.qml Watts.js
+  install -Dm644 -t "$pkgdir/usr/share/$pkgname/widgets/system/" widgets/system/{manifest.json,Activity.qml,Activity.js}
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname/" LICENSE licenses/*
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname/" README.md
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname/docs/" \
+    docs/{USAGE.md,TESTING.md,blood.webp,pulse.svg,studio.png,doctor.png,shortcuts.png,commands.png,themes.png,battery.png,displays.png,widgets.png}
+  install -Dm644 docs/blood-moon/colors.toml "$pkgdir/usr/share/doc/$pkgname/docs/blood-moon/colors.toml"
+  ln -s "../../licenses/$pkgname" "$pkgdir/usr/share/doc/$pkgname/licenses"
+  ln -s licenses/LICENSE "$pkgdir/usr/share/doc/$pkgname/LICENSE"
+}

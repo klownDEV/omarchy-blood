@@ -1,0 +1,41 @@
+namespace omarchy_blood
+
+priv const HELP: str = "Usage: omarchy-blood battery [--shell | --json]\n       omarchy-blood system [--json | --watch | --shell | --bar-widget]\n       omarchy-blood commands [--all] [--json] [WORDS...]\n       omarchy-blood shortcuts [--all | --overlaps] [--search QUERY] [--json] [--stdin]\n       omarchy-blood doctor [--json] [--strict]\n       omarchy-blood theme --help\n       omarchy-blood monitor --help\n       omarchy-blood --help | --version\n"
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cmd = args.get_cloned(0) ?? ""
+        if cmd == "doctor" { return doctor_command(args)? }
+        if cmd == "shortcuts" { return shortcuts_command(args)? }
+        if cmd == "commands" { return commands_command(args)? }
+        if cmd == "system" { return system_command(args)? }
+        if cmd == "theme" { return theme_command(args)? }
+        if cmd == "monitor" { return monitor_command(args)? }
+        let mode = args.get_cloned(1) ?? ""
+        if args.is_empty() || (args.len() == 1 && (cmd == "--help" || cmd == "-h")) || (args.len() == 2 && cmd == "battery" && mode == "--help") {
+            std.sys.Stdio.write_out(HELP)?
+            return 0
+        }
+        if args.len() == 1 && cmd == "--version" {
+            std.sys.Stdio.write_out("omarchy-blood 0.6.0\n")?
+            return 0
+        }
+        if cmd != "battery" || args.len() > 2 || (args.len() == 2 && mode != "--json" && mode != "--shell") {
+            std.sys.Stdio.eprintln(HELP.trim())
+            return 2
+        }
+        let root = std.sys.Env.var("OMARCHY_POWER_SUPPLY_PATH") ?? ""
+        if root.is_empty() { root = "/sys/class/power_supply" }
+        let battery = detect(root) ?? {
+            std.sys.Stdio.eprintln("omarchy-blood: cannot list power supplies")
+            return 1
+        }
+        if mode == "--json" {
+            std.sys.Stdio.write_out("${std.json.encode(battery)}\n")?
+        } else if battery is .Some(b) {
+            std.sys.Stdio.write_out(render(b, mode == "--shell"))?
+        }
+        0
+    }
+}

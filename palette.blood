@@ -1,0 +1,157 @@
+namespace omarchy_blood
+
+// Flat Omarchy color tables only. Treat the palette as data, never as Lua,
+// shell code, or a general-purpose TOML configuration.
+pub fn safe_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 96 || name.starts_with(".") || name.contains("..") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == 95 || c == 45 || c == 46) { return false }
+    }
+    true
+}
+
+pub fn read_small(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, 1048576) ?? return .None
+    .Some(bytes.to_str() ?? return .None)
+}
+
+@derive(Copy)
+pub struct Rgb { pub r: u8, pub g: u8, pub b: u8 }
+
+pub fn parse_color(value: str) -> Option<Rgb> {
+    if value.len() != 7 || !value.starts_with("#") { return .None }
+    let parts = std.enc.hex_decode_vec(value[1..]) ?? return .None
+    if parts.len() != 3 { return .None }
+    .Some(Rgb { r: parts[0], g: parts[1], b: parts[2] })
+}
+
+pub fn hex_color(rgb: Rgb) -> str {
+    let bytes = [rgb.r, rgb.g, rgb.b]
+    "#${std.enc.hex_str(bytes)}"
+}
+
+priv fn channel(a: u8, b: u8, amount: f64) -> u8 {
+    (a.to_f64() * (1.0 - amount) + b.to_f64() * amount + 0.5).to_u8()
+}
+
+pub fn blend(a: str, b: str, amount: f64) -> Option<str> {
+    let .Some(x) = parse_color(a) else { return .None }
+    let .Some(y) = parse_color(b) else { return .None }
+    if !(amount >= 0.0 && amount <= 1.0) { return .None }
+    .Some(hex_color(Rgb {
+        r: channel(x.r, y.r, amount),
+        g: channel(x.g, y.g, amount),
+        b: channel(x.b, y.b, amount),
+    }))
+}
+
+// Relative luminance of opaque sRGB colors, per WCAG 2.2.
+priv fn linear_channel(byte: u8) -> f64 {
+    let c = byte.to_f64() / 255.0
+    if c <= 0.04045 { c / 12.92 } else { std.f64.pow((c + 0.055) / 1.055, 2.4) }
+}
+
+priv fn luminance(c: Rgb) -> f64 {
+    0.2126 * linear_channel(c.r) + 0.7152 * linear_channel(c.g) + 0.0722 * linear_channel(c.b)
+}
+
+pub fn contrast(a: Rgb, b: Rgb) -> f64 {
+    let x = luminance(a)
+    let y = luminance(b)
+    (std.num.max(x, y) + 0.05) / (std.num.min(x, y) + 0.05)
+}
+
+priv fn unquote(raw: str) -> Option<str> {
+    let s = raw.trim()
+    for q in ["\"", "'"] {
+        if s.starts_with(q) {
+            let pair = s[1..].split_once(q) ?? return .None
+            let tail = pair.after.trim()
+            if !tail.is_empty() && !tail.starts_with("#") { return .None }
+            return .Some(pair.before.clone())
+        }
+    }
+    .Some(s)
+}
+
+priv fn alias_color(mut palette: Map<str, str>, key: str, source: str) {
+    if !palette.contains(key) {
+        if palette.lookup(source) is .Some(value) { palette.insert(key.clone(), move value) }
+    }
+}
+
+priv fn shade(mut palette: Map<str, str>, key: str, base: str, light: bool, ratio: f64) {
+    if palette.contains(key) { return }
+    let source = palette.get(base) ?? return
+    let dest = if light { "#ffffff" } else { "#000000" }
+    if blend(source, dest, ratio) is .Some(result) { palette.insert(key.clone(), move result) }
+}
+
+priv fn aliases(mut p: Map<str, str>, light_file: bool) -> bool {
+    let short = ["bg", "dark_bg", "darker_bg", "lighter_bg", "fg", "dark_fg", "light_fg", "bright_fg"]
+    let long = ["background", "dark_background", "darker_background", "lighter_background", "foreground", "dark_foreground", "light_foreground", "bright_foreground"]
+    let colors = ["background", "red", "green", "yellow", "blue", "magenta", "cyan", "foreground",
+                  "muted", "bright_red", "bright_green", "bright_yellow", "bright_blue", "bright_magenta", "bright_cyan", "bright_foreground"]
+    for i in 0..8 { alias_color(mut p, long[i], short[i]) }
+    for i in 0..16 { alias_color(mut p, colors[i], "color$i") }
+    let bg = p.get("background") ?? return false
+    let fg = p.get("foreground") ?? return false
+    let .Some(rgb) = parse_color(bg) else { return false }
+    p.insert("color0", bg.clone())
+    p.insert("color7", move fg)
+    alias_color(mut p, "magenta", "purple")
+    alias_color(mut p, "bright_magenta", "bright_purple")
+    alias_color(mut p, "light_foreground", "foreground")
+    alias_color(mut p, "bright_foreground", "foreground")
+    let cursor = p.get("bright_foreground") ?? return false
+    p.insert("cursor", move cursor)
+    alias_color(mut p, "lighter_background", "background")
+    alias_color(mut p, "dark_foreground", "color8")
+    alias_color(mut p, "dark_foreground", "foreground")
+    alias_color(mut p, "muted", "dark_foreground")
+    for fallback in ["selection_background", "color8", "background"] {
+        alias_color(mut p, "selection", fallback)
+    }
+    alias_color(mut p, "selection_background", "selection")
+    alias_color(mut p, "selection_foreground", "bright_foreground")
+    alias_color(mut p, "orange", "yellow")
+    shade(mut p, "brown", "orange", false, 0.5)
+    shade(mut p, "dark_background", "background", false, 0.25)
+    shade(mut p, "darker_background", "background", false, 0.5)
+    for i in 1..7 { shade(mut p, colors[i + 8], colors[i], true, 0.2) }
+    alias_color(mut p, "purple", "magenta")
+    alias_color(mut p, "bright_purple", "bright_magenta")
+    for i in 0..16 { alias_color(mut p, "color$i", colors[i]) }
+    for i in 0..8 {
+        if p.lookup(long[i]) is .Some(v) { p.insert(short[i].clone(), move v) }
+    }
+    let bright = rgb.r.to_u64() + rgb.g.to_u64() + rgb.b.to_u64() > 382
+    let mode = p.get("mode") ?? p.get("theme_type") ?? if light_file || bright { "light" } else { "dark" }
+    p.insert("mode", mode.clone())
+    p.insert("theme_type", move mode)
+    true
+}
+
+pub fn palette_from(text: str, light_file: bool) -> Option<Map<str, str>> {
+    let p: Map<str, str> = Map.new()
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line.len() > 1024 || p.len() >= 256 { return .None }
+        let pair = line.split_once("=") ?? return .None
+        let key = unquote(pair.before) ?? return .None
+        let value = unquote(pair.after) ?? return .None
+        if !safe_name(key) || p.contains(key) { return .None }
+        if key == "mode" || key == "theme_type" {
+            if value != "dark" && value != "light" { return .None }
+        } else if key == "hyprland_active_border" || key == "hyprland_inactive_border" {
+            if value.is_empty() || value.len() > 512 { return .None }
+        } else if parse_color(value).is_none() {
+            return .None
+        }
+        p.insert(move key, move value)
+    }
+    if !aliases(mut p, light_file) || !valid_borders(p) { return .None }
+    .Some(move p)
+}

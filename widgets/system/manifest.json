@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "klowndev.system",
+  "name": "System activity",
+  "version": "0.6.0",
+  "author": "klownDEV",
+  "description": "CPU and memory use with a local Blood reader",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Activity.qml" },
+  "barWidget": {
+    "displayName": "System activity",
+    "description": "Show CPU and RAM. Click for a compact reading.",
+    "category": "System",
+    "defaultSection": "right",
+    "allowMultiple": false
+  }
+}

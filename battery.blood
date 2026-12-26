@@ -1,0 +1,158 @@
+namespace omarchy_blood
+
+// Values are expressed in the units in their field names. Missing telemetry
+// stays absent, including a failed kernel read of an existing attribute.
+@derive(std.Json)
+pub struct Battery {
+    device: str
+    state: str
+    percentage: Option<u64>
+    rate_w: Option<f64>
+    energy_wh: Option<f64>
+    full_wh: Option<f64>
+    minutes: Option<u64>
+    health_percent: Option<u64>
+    cycles: Option<u64>
+    limit_supported: bool
+    threshold_start: Option<u64>
+    threshold_end: Option<u64>
+    ac_online: bool
+}
+
+priv fn attr(dir: str, key: str) -> str needs { std.sys.Fs } {
+    let value = kernel_text("$dir/$key", 256, false) ?? ""
+    value.trim()
+}
+
+// Compare like units before doing any voltage conversion. A missing design
+// capacity cannot be inferred from the current state of charge.
+priv fn health(dir: str) -> Option<u64> needs { std.sys.Fs } {
+    for kind in ["energy", "charge"] {
+        let design = reading(dir, "${kind}_full_design") ?? 0
+        if design <= 0 { continue }
+        let full = reading(dir, "${kind}_full") ?? 0
+        if full <= 0 { continue }
+        let pct = (full.to_u64() * 100 + design.to_u64() / 2) / design.to_u64()
+        return .Some(std.num.min(pct, 100))
+    }
+    .None
+}
+
+// Limit numeric input before conversion or multiplication. Some drivers
+// report a negative discharge current or power.
+priv fn reading(dir: str, key: str) -> Option<i64> needs { std.sys.Fs } {
+    let n = std.num.parse_i64(attr(dir, key)) ?? return .None
+    if n < -10000000000 || n > 10000000000 { return .None }
+    .Some(n)
+}
+
+priv fn bounded(dir: str, key: str, limit: u64) -> Option<u64> needs { std.sys.Fs } {
+    let .Some(n) = reading(dir, key) else { return .None }
+    if n < 0 || n.to_u64() > limit { return .None }
+    .Some(n.to_u64())
+}
+
+priv fn power(dir: str) -> Option<f64> needs { std.sys.Fs } {
+    if reading(dir, "power_now") is .Some(n) {
+        return .Some(std.f64.abs(n.to_f64()) / 1000000.0)
+    }
+    let .Some(amps) = reading(dir, "current_now") else { return .None }
+    let .Some(volts) = reading(dir, "voltage_now") else { return .None }
+    if volts <= 0 { return .None }
+    .Some(std.f64.abs(amps.to_f64()) * volts.to_f64() / 1000000000000.0)
+}
+
+priv fn energy(dir: str, suffix: str, voltage: i64) -> Option<f64> needs { std.sys.Fs } {
+    if reading(dir, "energy_$suffix") is .Some(n) {
+        if n >= 0 { return .Some(n.to_f64() / 1000000.0) }
+    }
+    let .Some(charge) = reading(dir, "charge_$suffix") else { return .None }
+    if voltage <= 0 || charge < 0 { return .None }
+    .Some(charge.to_f64() * voltage.to_f64() / 1000000000000.0)
+}
+
+priv fn state_of(status: str, ac: bool, pct: Option<u64>, limit: Option<u64>, rate: Option<f64>) -> str {
+    if ac && limit is .Some(end) {
+        if status == "Not charging" { return "holding" }
+        if pct is .Some(p) {
+            if status == "Full" && p < 99 { return "holding" }
+            if status == "Charging" && end < 99 && p >= end && (rate ?? 1.0) <= 0.2 { return "holding" }
+        }
+    }
+    match status {
+        "Charging" => "charging",
+        "Discharging" => "discharging",
+        "Not charging" => "pending-charge",
+        "Full" => "fully-charged",
+        _ => "unknown",
+    }
+}
+
+priv fn estimate(state: str, rate: Option<f64>, energy_now: Option<f64>, full: Option<f64>, limit: Option<u64>) -> Option<u64> {
+    let .Some(watts) = rate else { return .None }
+    let .Some(now) = energy_now else { return .None }
+    if watts <= 0.2 { return .None }
+    let remaining = now
+    if state == "charging" {
+        let .Some(size) = full else { return .None }
+        remaining = size * (limit ?? 100).to_f64() / 100.0 - now
+    } else if state != "discharging" {
+        return .None
+    }
+    if remaining <= 0.0 { return .None }
+    let minutes = (remaining * 60.0 / watts + 0.5).to_u64()
+    if minutes == 0 { return .None }
+    .Some(minutes)
+}
+
+priv fn sample(root: str, name: str, ac: bool) -> Battery needs { std.sys.Fs } {
+    let dir = "$root/$name"
+    let voltage = reading(dir, "voltage_min_design") ?? 0
+    if voltage <= 0 { voltage = reading(dir, "voltage_now") ?? 0 }
+    let now = energy(dir, "now", voltage)
+    let full = energy(dir, "full", voltage)
+    let pct = bounded(dir, "capacity", 100)
+    if pct.is_none() && now is .Some(current) && full is .Some(size) && size > 0.0 {
+        pct = .Some((std.num.min(current / size, 1.0) * 100.0 + 0.5).to_u64())
+    }
+    let rate = power(dir)
+    let start = bounded(dir, "charge_control_start_threshold", 100)
+    let end = bounded(dir, "charge_control_end_threshold", 100)
+    let supported = end.is_some()
+    if end == .Some(0) || end == .Some(100) { end = .None }
+    if (start ?? 0) == 0 || (start ?? 0) >= (end ?? 0) { start = .None }
+    let state = state_of(attr(dir, "status"), ac, pct, end, rate)
+    let minutes = estimate(state, rate, now, full, end)
+    if minutes.is_none() && (rate ?? 0.0) <= 0.2 {
+        let key = if state == "charging" && (end ?? 100) == 100 { "time_to_full_now" }
+            else if state == "discharging" { "time_to_empty_now" } else { "" }
+        if !key.is_empty() {
+            if bounded(dir, key, 31536000) is .Some(seconds) && seconds >= 30 {
+                minutes = .Some((seconds + 30) / 60)
+            }
+        }
+    }
+    Battery {
+        device: name.clone(), state: move state, percentage: pct, rate_w: rate,
+        energy_wh: now, full_wh: full, minutes: minutes,
+        health_percent: health(dir), cycles: bounded(dir, "cycle_count", 1000000),
+        limit_supported: supported,
+        threshold_start: start, threshold_end: end, ac_online: ac,
+    }
+}
+
+pub fn detect(root: str) -> Option<Battery> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    let ac = false
+    for entry in std.sys.Fs.list(root)? {
+        let dir = "$root/${entry.name}"
+        let kind = attr(dir, "type")
+        if kind == "Mains" && attr(dir, "online") == "1" { ac = true }
+        if kind == "Battery" && attr(dir, "scope") != "Device" && attr(dir, "present") != "0" {
+            names.push(entry.name.clone())
+        }
+    }
+    if names.is_empty() { return .None }
+    names.sort()
+    .Some(sample(root, names[0], ac))
+}

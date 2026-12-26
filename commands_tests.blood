@@ -1,0 +1,55 @@
+namespace omarchy_blood
+
+test "command comments, overrides and aliases" {
+    let .Some(c) = command_record("omarchy-demo-old-name",
+        "#!/bin/sh\r\n\n # omarchy:group=tool\n# omarchy:name=new\n# omarchy:summary=Demo\ttext\r\n# omarchy:aliases=omarchy tool new | omarchy sample | |\n# omarchy:examples=one | two \n# omarchy:requires-sudo=true\necho body\n# omarchy:hidden=true\n") else { assert false; return }
+    assert c.route == "omarchy tool new"
+    assert c.filename_route == "omarchy demo old name"
+    assert c.summary == "Demo text"
+    assert c.aliases.len() == 1 && c.aliases[0] == "omarchy sample"
+    assert c.routes.len() == 3 && c.routes[0] == c.filename_route
+    assert c.examples.len() == 2 && c.examples[1] == "two"
+    assert c.requires_sudo && !c.hidden
+}
+
+test "command fallbacks and argument precedence" {
+    let .Some(c) = command_record("omarchy-demo-test",
+        "# First comment\n# omarchy:name=\n# omarchy:subcommand=add <n> — Add\n# omarchy:subcommand=list — List\n# omarchy:hidden=true") else { assert false; return }
+    assert c.name.is_empty() && c.route == "omarchy demo"
+    assert c.hidden && !c.requires_sudo
+    assert c.summary == "First comment"
+    assert c.args == "add <n> | list"
+    let .Some(one) = command_record("omarchy-one", "# omarchy:subcommand=go — Go\n# omarchy:args=now\n") else { assert false; return }
+    assert one.args == "now" && one.summary == "Run the one command"
+    assert one.routes.len() == 1
+}
+
+test "command metadata has finite scope and plain text" {
+    let lines = ""
+    for i in 0..80 { lines.push("# $i\n") }
+    let .Some(c) = command_record("omarchy-demo", "$lines# omarchy:hidden=true") else { assert false; return }
+    assert !c.hidden
+    assert command_record("omarchy-bad/name", "# Example").is_none()
+    assert command_record("omarchy-demo", "# omarchy:summary=untrusted\u{1b}[1m").is_none()
+    assert command_record("omarchy-demo", "# omarchy:summary=abc\u{202e}def").is_none()
+}
+
+test "command search orders routes before descriptions and details" {
+    let entries = [
+        command_record("omarchy-alpha", "# omarchy:args=[screenshot]"),
+        command_record("omarchy-capture-qr", "# omarchy:summary=Scan screenshot"),
+        command_record("omarchy-capture-screenshot", "# omarchy:alias=omarchy shot"),
+        command_record("omarchy-restart-wifi", "# omarchy:summary=Restart Wi-Fi"),
+    ]
+    let items: Vec<CommandEntry> = []
+    for entry in entries {
+        let .Some(c) = entry else { assert false; return }
+        items.push(c.clone())
+    }
+    let matches = command_matches(items, "SKÄRMDUMP")
+    assert matches.len() == 3 && matches[0] == 2 && matches[1] == 1 && matches[2] == 0
+    assert command_matches(items, "starta om wifi")[0] == 3
+    assert command_matches(items, "shot capture")[0] == 2
+    assert command_matches(items, "shot audio").is_empty()
+    assert command_matches(items, " ").len() == 4
+}

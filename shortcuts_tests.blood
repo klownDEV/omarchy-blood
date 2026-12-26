@@ -1,0 +1,67 @@
+namespace omarchy_blood
+
+test "shortcut chords use Lua separators and preserve numeric codes" {
+    assert shortcut_chord(65, "s", "0") == .Some("SUPER + SHIFT + S")
+    assert shortcut_chord(65, "SUPER SHIFT + S", "0") == .Some("SUPER + SHIFT + S")
+    assert shortcut_chord(65, "SUPER + SHIFT + S", "0") == .Some("SUPER + SHIFT + S")
+    assert shortcut_chord(4, "", "12") == .Some("CTRL + code:12")
+    assert shortcut_chord(9, "D", "0") == .Some("SHIFT + ALT + D")
+    assert shortcut_chord(0, "XF86AudioMute", "0") == .Some("XF86AudioMute")
+    assert shortcut_chord(64, "mouse:272", "0") == .Some("SUPER + mouse:272")
+    assert shortcut_chord(64, "SHIFT + S", "0").is_none()
+    assert shortcut_chord(64, "SUPER + SUPER + S", "0").is_none()
+    assert shortcut_chord(2, "S", "0").is_none()
+    assert shortcut_chord(0, "code:0", "0").is_none()
+    assert shortcut_chord(0, "not a key", "0").is_none()
+    assert shortcut_chord(0, "", "0").is_none()
+}
+
+test "release, long press and submap boundaries stay separate" {
+    let b = "\n\tmodmask: 65\n\tkey: S\n\tkeycode: 0\n"
+    let text = "bindd${b}bindrd${b}bind\n\tflags: long_press${b}bindd${b}\tsubmap: HIDDEN_NAME"
+    let .Some(summary) = shortcut_report(text, "") else { assert false; return }
+    assert summary.groups.is_empty() && summary.total == 4 && summary.skipped == 0
+    assert summary.possible_overlaps == 0
+    let .Some(all) = shortcut_report(text, "--all") else { assert false; return }
+    assert all.groups.len() == 4
+    assert all.groups[1].event == "release"
+    assert all.groups[2].event == "long_press"
+    assert all.groups[3].context == 1
+    assert !std.json.encode(all).contains("HIDDEN_NAME")
+}
+
+test "shortcut review lists one group for each repeated trigger" {
+    let b = "\n\tmodmask: 64\n\tkey: R\n\tdescription: DO_NOT_PRINT\n\targ: NO_ARGUMENT\n"
+    let text = "bindd${b}binde${b}bindd${b}bindrd${b}bind\n\tflags: locked, release${b}"
+    let .Some(result) = shortcut_report(text, "--overlaps") else { assert false; return }
+    assert result.possible_overlaps == 2 && result.groups.len() == 2
+    assert result.groups[0].positions.len() == 3 && result.groups[0].positions[2] == 3
+    assert result.groups[1].event == "release" && result.groups[1].positions.len() == 2
+    let encoded = std.json.encode(result)
+    assert !encoded.contains("DO_NOT_PRINT") && !encoded.contains("NO_ARGUMENT")
+}
+
+test "unsupported shortcut fields are counted as skipped" {
+    let b = "\n\tmodmask: 64\n\tkey: R\n"
+    let text = "bind${b}\tcatchall: true\nbind${b}\tkey: X\nbind\n\tflags: ignore_mods${b}bindd\n\tkey: S"
+    let .Some(result) = shortcut_report(text, "--all") else { assert false; return }
+    assert result.total == 4 && result.skipped == 4
+    assert result.groups.is_empty()
+    assert shortcut_report("invalid data", "").is_none()
+}
+
+test "shortcut search ranks exact combinations and keeps modifier keys separate" {
+    let rows: Vec<Vec<str>> = [["SUPER", "SHIFT", "S"], ["SUPER", "S"], ["CTRL", "SUPER", "K"], ["XF86AUDIOMUTE"]]
+    assert shortcut_matches(rows, "s + win") == [1, 0]
+    assert shortcut_matches(rows, "=s + win") == [1]
+    assert shortcut_matches(rows, "=super") == []
+    assert shortcut_matches(rows, "=mute").is_empty()
+    assert shortcut_matches(rows, "=xf86audiomute") == [3]
+    assert shortcut_matches(rows, "=").is_empty()
+    assert shortcut_matches(rows, "META  shift S") == [0]
+    assert shortcut_matches(rows, "control k") == [2]
+    assert shortcut_matches(rows, "S") == [0, 1]
+    assert shortcut_matches(rows, "mute") == [3]
+    assert shortcut_matches(rows, "+++").is_empty()
+    assert shortcut_matches(rows, "") == [0, 1, 2, 3]
+}
