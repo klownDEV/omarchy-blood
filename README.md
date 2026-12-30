@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/klowndev/omarchy-blood.svg)](https://bloodpkg.org/pkg/klowndev/omarchy-blood/)
+
 <h1 align="center">
   <img src="docs/blood.webp" width="100%" alt="Omarchy Blood">
 </h1>
