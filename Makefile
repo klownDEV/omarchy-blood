@@ -22,7 +22,7 @@ export PATH := $(CURDIR)/build/tools/blood:$(CURDIR)/build/tools/bin:$(PATH)
 export LD_LIBRARY_PATH := $(CURDIR)/build/tools/lib$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH))
 endif
 
-.PHONY: build test desktop-test package portable bench bench-system bench-commands privacy studio studio-test studio-portable studio-package release-test
+.PHONY: build test desktop-test package portable bench bench-system bench-commands privacy studio studio-test studio-portable studio-package release-test prepare-release
 build:
 	mkdir -p build
 	blood build -o build/omarchy-blood
@@ -40,6 +40,7 @@ test: build
 	python3 tests/themes.py
 	python3 tests/monitors.py
 	python3 tests/privacy.py
+	python3 tests/release.py
 	python3 tests/setup.py
 	python3 tests/docs.py
 	node tests/widget.cjs
@@ -102,6 +103,9 @@ studio-portable: portable studio-test
 
 release-test: studio-portable
 	python3 tests/portable.py dist/$(TARBALL) dist/$(STUDIO_TARBALL)
+
+prepare-release:
+	python3 tools/prepare_release.py
 
 package: portable
 	test "$(ARCH)" = x86_64

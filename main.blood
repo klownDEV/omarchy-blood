@@ -18,7 +18,7 @@ pub fn main() -> u8 fails { std.sys.IoError } {
             return 0
         }
         if args.len() == 1 && cmd == "--version" {
-            std.sys.Stdio.write_out("omarchy-blood 0.6.0\n")?
+            std.sys.Stdio.write_out("omarchy-blood 0.7.0\n")?
             return 0
         }
         if cmd != "battery" || args.len() > 2 || (args.len() == 2 && mode != "--json" && mode != "--shell") {

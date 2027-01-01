@@ -183,7 +183,8 @@ priv fn monitor_output(args: Vec<str>) -> Option<str> needs { std.sys.Fs, std.sy
         for s in p.screens {
             if s.name == name {
                 let scale = clean_scale(s.width, s.height, requested) ?? return .None
-                let adjusted = Screen { scale: scale, ..s }
+                let adjusted = s.clone()
+                adjusted.scale = scale
                 return .Some(screen_line(adjusted, true))
             }
         }

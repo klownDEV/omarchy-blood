@@ -12,6 +12,8 @@ Use a regular user account. Run from a checkout with the pinned Blood toolchain,
 | `STUDIO_FIXTURES=1 make release-test` | Both portable archives, the Qt UI in English and Swedish, CLI installation, Studio upgrade and removal |
 | `make desktop-test` | Installed Omarchy tools, stock palettes, templates, languages, command catalogs and real Quickshell components |
 | `make privacy` | Tracked files, history, no-reply addresses, clean checkout and Gitleaks |
+| `python3 tests/release.py` | Offline rehearsals with disposable Git histories, stale versions and corrupted downloads |
+| `make prepare-release` | Local review copy, tested archives and website handoff based on current public main |
 | `make bench-commands` and `make bench-system` | Local comparisons with the installed scripts after checking matching outputs |
 
 The release test needs Python 3.12 or later for filtered archive extraction. The end-user installer only needs Python 3.9 or later.
@@ -76,7 +78,27 @@ Use synthetic examples. Never commit live profiles, machine inventories, persona
 
 Run `make privacy` in a Git checkout. Check the index, release manifest and complete history. Automated scanning is a backstop. Review every change manually. Use a no-reply address for both author and committer. Never print credentials to debug a build.
 
-The GitHub workflow has read-only repository permission. A separate job scans full history before the build. The next job runs the release test with synthetic fixtures. A manual run on main keeps only the two tested archives and their SHA-256 files for seven days. No job publishes releases or changes visibility.
+GitHub checks pushes to main, pull requests and manual runs in the public project and the owner's private development repository. The workflow has read-only repository permission. A separate job scans full history before the build. The next job runs the release test with synthetic fixtures. A manual run on main keeps only the two tested archives and their SHA-256 files for seven days. No job publishes releases or changes visibility.
+
+## Prepare a release
+
+Start each development cycle from the latest public main. Work in a separate private repository with a single private push destination. Keep the website and its deployment settings separate. Even private commits must pass the same privacy review as public source.
+
+1. Integrate any new commits from [public main](https://github.com/klownDEV/omarchy-blood/tree/main), including contributions and the previous release. Keep their original commit IDs. Check that the CLI, package, both widget manifests and installation examples agree on the new version.
+2. Review staged changes with `git diff --cached` and `python3 tools/privacy.py --staged`. Commit with the project no-reply identity. Review the full difference against public main, including documentation, images and workflow files. A clean history still publishes the final file contents.
+3. Run `make prepare-release` from the clean development checkout on Linux x86-64. Use the build dependencies above, Gitleaks and a repository-local GitHub no-reply address for the maintainer. Preparation reads the public GitHub repository over HTTPS without account credentials. It never pushes, creates a tag, deploys or changes visibility.
+
+Each successful run prints a new directory under `build/releases/`.
+
+| Output | Review |
+| --- | --- |
+| `source/` | The public history plus one local release commit, with no configured remotes. Inspect `git show --stat HEAD` and `git diff HEAD^ HEAD` from this folder. |
+| `dist/` | The CLI and Studio archives built in isolation, each with a matching SHA-256 file. Treat these as local candidates. |
+| `website-update.md` | Draft links for the website maintainer. Use them only after the release and its downloads are public. |
+
+The tool checks the exact file tree and modes and runs the full portable test suite. It stops if public main moves during the build, the version tag exists, or development changes. If a check fails, address it in development and prepare a fresh candidate.
+
+Publication requires a separate maintainer decision. Recheck public main and tag availability immediately before publishing. Only the reviewed release commit may advance `klownDEV/omarchy-blood` by fast-forward. Keep development branches, local build directories and raw logs private. Use the verified artifacts from the approved release build. Update the website on its own client after checking all public URLs.
 
 ## Independent source snapshot
 

@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "klowndev.watts",
   "name": "Battery watts",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "author": "klownDEV",
   "description": "Live battery charge or discharge rate from omarchy-blood",
   "kinds": ["bar-widget"],

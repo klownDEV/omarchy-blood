@@ -41,7 +41,9 @@ class Command(unittest.TestCase):
 
     def test_usage(self):
         self.assertIn("Usage", self.call("--help"))
-        self.assertIn("0.6.0", self.call("--version"))
+        manifest = Path(__file__).resolve().parents[1] / "manifest.json"
+        version = json.loads(manifest.read_text())["version"]
+        self.assertEqual(self.call("--version"), f"omarchy-blood {version}\n")
         self.assertIn("commands", self.call("--help"))
         self.assertIn("doctor", self.call("--help"))
         self.assertIn("shortcuts", self.call("--help"))

@@ -11,7 +11,9 @@ permissions:
 
 jobs:
   privacy:
-    if: github.repository == 'klownDEV/omarchy-blood'
+    if: >-
+      github.repository == 'klownDEV/omarchy-blood' ||
+      (github.repository_owner == 'klownDEV' && github.event.repository.private == true)
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
@@ -37,7 +39,6 @@ jobs:
 
   portable:
     needs: privacy
-    if: github.repository == 'klownDEV/omarchy-blood'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -60,8 +61,8 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
-          curl --proto '=https' -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz -o blood.tar.gz
-          echo '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  blood.tar.gz' | sha256sum -c -
+          curl --proto '=https' -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz -o blood.tar.gz
+          echo '634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  blood.tar.gz' | sha256sum -c -
           mkdir toolchain
           tar -xzf blood.tar.gz -C toolchain
           echo "$RUNNER_TEMP/toolchain" >> "$GITHUB_PATH"

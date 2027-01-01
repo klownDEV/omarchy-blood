@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "klowndev.system",
   "name": "System activity",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "author": "klownDEV",
   "description": "CPU and memory use with a local Blood reader",
   "kinds": ["bar-widget"],

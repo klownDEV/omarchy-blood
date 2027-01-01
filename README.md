@@ -22,7 +22,7 @@
 
 ## Blood Studio
 
-**New in 0.6.0** · Before an update, press <kbd>7</kbd> for **Blood Doctor**. It checks six parts of your setup and opens the first item that needs attention. You can copy a command to investigate it yourself.
+Before an update, press <kbd>7</kbd> for **Blood Doctor**. It checks six parts of your setup and opens the first item that needs attention. You can copy a command to investigate it yourself.
 
 Planning a new keybinding? Press <kbd>6</kbd>, type `super shift s` and turn on **Exact keys**. **Shortcut Inspector** separates a key press from a release and flags combinations that can trigger multiple actions.
 
@@ -69,7 +69,9 @@ Studio follows your desktop accent and supports English and Swedish. Use <kbd>1<
 
 ## Install
 
-**Preview 0.6.0 · Linux x86-64 · Python 3.9+**
+**Source version 0.7.0 · Linux x86-64 · Python 3.9+**
+
+Development builds may be ahead of the published preview. For a ready-to-use download, choose a [published release](https://github.com/klownDEV/omarchy-blood/releases) and follow the instructions for that version.
 
 Run the installer as your regular user on Omarchy. It installs under `~/.local`.
 
@@ -79,7 +81,7 @@ Run the installer as your regular user on Omarchy. It installs under `~/.local`.
 ./install --studio --deps
 ```
 
-For just the CLI, use `./install --cli --deps`. The `--deps` option asks `omarchy pkg add` for missing Arch packages, which may require administrator access. If Blood is missing, the installer also downloads the [Blood 0.0.23 compiler](https://github.com/anomalyco/blood/releases/tag/v0.0.23), verifies its pinned SHA-256 digest and removes it after the build.
+For just the CLI, use `./install --cli --deps`. The `--deps` option asks `omarchy pkg add` for missing Arch packages, which may require administrator access. If Blood is missing, the installer also downloads the [Blood 0.0.30 compiler](https://github.com/anomalyco/blood/releases/tag/v0.0.30), verifies its pinned SHA-256 digest and removes it after the build.
 
 **From a portable archive**, choose the CLI edition for terminal use or the Studio edition for both programs and a launcher entry. Both editions come prebuilt.
 
@@ -89,13 +91,13 @@ For just the CLI, use `./install --cli --deps`. The `--deps` option asks `omarch
 Place the archive and its trusted SHA-256 file in an empty directory. For Studio, run the following in that directory.
 
 ```sh
-file=omarchy-blood-0.6.0-studio-linux-x86_64.tar.gz
+file=omarchy-blood-0.7.0-studio-linux-x86_64.tar.gz
 sha256sum -c "$file.sha256" &&
   tar -xzf "$file" &&
-  cd omarchy-blood-0.6.0
+  cd omarchy-blood-0.7.0
 ```
 
-For the CLI edition, set `file=omarchy-blood-0.6.0-linux-x86_64.tar.gz` instead. Extract each edition separately. Run `./omarchy-blood --help` to try the CLI before installing.
+For the CLI edition, set `file=omarchy-blood-0.7.0-linux-x86_64.tar.gz` instead. Extract each edition separately. Run `./omarchy-blood --help` to try the CLI before installing.
 
 Studio needs the Qt 6 series in `studio-qt.txt` or a compatible newer one, including Quick, Controls, Layouts and SVG. Use `./install --cli` to skip Studio.
 
@@ -163,7 +165,9 @@ Add `--widgets` to remove matching widgets through Omarchy and `--dry-run` to pr
 
 ## Build from source
 
-For a manual build, use Blood 0.0.23, Clang 16+ and GNU Make. Studio adds a C++17 compiler, qmake6 and the Qt modules listed under [Install](#install). Blood is pre-alpha, so builds pin the compiler version.
+Working in a Git checkout? Start with `CONTRIBUTING.md` for setup on another computer, `ARCHITECTURE.md` for the code map and `PROJECT_STATUS.md` for the current handoff. Assistants should read `AGENTS.md` first.
+
+For a manual build, use Blood 0.0.30, Clang 16+ and GNU Make. Studio adds a C++17 compiler, qmake6 and the Qt modules listed under [Install](#install). Blood is pre-alpha, so builds pin the compiler version.
 
 ```sh
 make build

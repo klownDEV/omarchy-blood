@@ -26,8 +26,9 @@ WIDGETS = {
     "klowndev.watts": ("", "Watts"),
     "klowndev.system": ("widgets/system", "Activity"),
 }
-COMPILER = "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz"
-COMPILER_SHA256 = "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a"
+COMPILER = "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz"
+COMPILER_SHA256 = "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
+COMPILER_SIZE = 136224757
 
 
 class Problem(Exception):
@@ -194,9 +195,9 @@ def build(studio, fetch):
         if fetch:
             archive = Path(work) / "compiler.tar.gz"
             download = ["curl", "-q", "--proto", "=https", "-fsSL", "--retry", "2",
-                        "--max-time", "180", "--max-filesize", "134322005", "-o", archive, COMPILER]
+                        "--max-time", "180", "--max-filesize", str(COMPILER_SIZE), "-o", archive, COMPILER]
             if subprocess.run(download).returncode:
-                raise Problem("Could not download Blood. Check connectivity or install Blood 0.0.23 locally.")
+                raise Problem("Could not download Blood. Check connectivity or install Blood 0.0.30 locally.")
             checksum = hashlib.sha256()
             with archive.open("rb") as stream:
                 for block in iter(lambda: stream.read(1024 * 1024), b""):
@@ -231,10 +232,10 @@ def install(home, old, args):
     fetch = source and not (ROOT / "build/tools/blood/blood").is_file() and not shutil.which("blood")
     if fetch:
         if sys.platform != "linux" or os.uname().machine != "x86_64":
-            raise Problem("Install Blood 0.0.23 for this platform before building.")
+            raise Problem("Install Blood 0.0.30 for this platform before building.")
         if not (args.deps or args.dry_run):
-            raise Problem("Install Blood 0.0.23 or use --deps to download it for this build.")
-        print("Fetch and verify Blood 0.0.23 from GitHub for this build only (128 MiB).")
+            raise Problem("Install Blood 0.0.30 or use --deps to download it for this build.")
+        print("Fetch and verify Blood 0.0.30 from GitHub for this build only (130 MiB).")
     names = FULL if studio else BASE
     if not old.keys() <= names:
         raise Problem("Studio is already installed. Use a Studio build or uninstall it first.")

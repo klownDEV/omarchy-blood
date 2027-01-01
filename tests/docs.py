@@ -1,9 +1,10 @@
-"""Check local links, artwork, versions and examples in distribution docs."""
+"""Check local links, artwork, versions and the contributor handoff."""
 from html.parser import HTMLParser
 import json
 from pathlib import Path
 import re
 import struct
+import subprocess
 from xml.etree import ElementTree
 import zlib
 
@@ -16,8 +17,45 @@ for edition in ("", "-studio"):
 if f"cd omarchy-blood-{version}" not in README:
     raise SystemExit("README extraction example is stale")
 
+handoff = ("PROJECT_STATUS.md", "CONTRIBUTING.md", "ARCHITECTURE.md", "ROADMAP.md")
+agent_guide = (ROOT / "AGENTS.md").read_text()
+if any(f"]({name})" not in agent_guide for name in handoff):
+    raise SystemExit("Link every handoff document from AGENTS.md")
+for name in ("CLAUDE.md", "GEMINI.md"):
+    if (ROOT / name).read_text().strip() not in ("@AGENTS.md", "@./AGENTS.md"):
+        raise SystemExit(f"Use AGENTS.md as the shared instructions in {name}")
+if f"## Handoff for {version}" not in (ROOT / "PROJECT_STATUS.md").read_text().splitlines():
+    raise SystemExit("Refresh the project status for this source version")
+
+
+def tool_pins(text):
+    return re.findall(
+        r"(https://github\.com/(?:anomalyco/blood|gitleaks/gitleaks)/releases/download/\S+)"
+        r" -o (\S+)\s+echo '([a-f0-9]{64})  \2' \| sha256sum -c -", text)
+
+
+setup = (ROOT / "CONTRIBUTING.md").read_text()
+pins = tool_pins(setup)
+if len(pins) != 2 or sorted(pins) != sorted(tool_pins((ROOT / ".github/workflows/build.yml").read_text())):
+    raise SystemExit("Keep the contributor downloads and SHA-256 checks in sync with CI")
+# The application version and compiler version are independent. Check the
+# latter against the installer, documentation and CI, not against the release.
+toolchain = re.search(r'toolchain: "([0-9.]+)"', (ROOT / "package.blood").read_text()).group(1)
+compiler_url = f"https://github.com/anomalyco/blood/releases/download/v{toolchain}/blood-{toolchain}-linux-x86_64.tar.gz"
+compiler_pin = [entry for entry in pins if "/anomalyco/blood/" in entry[0]]
+installer = (ROOT / "install").read_text()
+if (len(compiler_pin) != 1 or compiler_pin[0][0] != compiler_url or
+        f'COMPILER = "{compiler_url}"' not in installer or
+        f'COMPILER_SHA256 = "{compiler_pin[0][2]}"' not in installer or
+        f"Blood {toolchain}" not in README):
+    raise SystemExit("Keep the Blood toolchain pin, installer, documentation and CI aligned")
+if "tar --exclude='*.blood' -xzf blood.tar.gz" not in setup:
+    raise SystemExit("Keep bundled Blood example sources out of the checkout")
+for example in re.findall(r"```bash\n(.*?)\n```", setup, re.S):
+    subprocess.run(["bash", "-n"], input=example, text=True, check=True)
+
 links = 0
-for name in ("README.md", "docs/TESTING.md", "docs/USAGE.md"):
+for name in ("README.md", "docs/TESTING.md", "docs/USAGE.md", "AGENTS.md", *handoff):
     page = ROOT / name
     body = page.read_text()
     targets = re.findall(r'\]\(([^)]+)\)|(?:href|src)="([^"]+)"', body)

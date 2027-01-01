@@ -111,6 +111,16 @@ class Monitor(unittest.TestCase):
         self.call("scale", "DP-6", "1", code=1)
         self.call("unknown", code=2)
 
+    def test_scale_preserves_other_display_fields(self):
+        extra = screen("HDMI-A-1", x=-1440, y=40, refreshRate=75.0, transform=1)
+        content = json.dumps([screen(), extra])
+        self.live.write_text(content)
+        expected = ('hl.monitor({ output = "HDMI-A-1", mode = "2560x1440@75", '
+                    'position = "-1440x40", scale = 2, transform = 1 })\n')
+        self.assertEqual(self.call("scale", "HDMI-A-1", "2"), expected)
+        self.assertEqual(self.live.read_text(), content)
+        self.assertFalse(self.dir.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
